@@ -44,12 +44,28 @@ spec:
   template:
     metadata: {labels: {app: ollama}}
     spec:
-      # Pull the model once into the PVC; `ollama pull` exits 0 when done.
+      # Pull the model once into the PVC. Recent ollama CLIs delegate `pull`
+      # to a running server ("could not connect to ollama server"), so start
+      # one in the background, wait for it, pull, exit. The serve process
+      # dies with the init container; the model stays in the PVC and the
+      # main container starts its own server. Pull progress shows in
+      # `kubectl logs -l app=ollama -c pull-model`.
       initContainers:
         - name: pull-model
           image: ollama/ollama:latest
           env: [{name: OLLAMA_MODELS, value: /models}]
-          command: ["ollama", "pull", "llama3.2:3b"]
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -e
+              ollama serve &
+              i=0
+              until ollama list >/dev/null 2>&1; do
+                i=$((i+1))
+                if [ "$i" -ge 60 ]; then echo "ollama serve did not start"; exit 1; fi
+                sleep 2
+              done
+              ollama pull llama3.2:3b
           volumeMounts: [{name: models, mountPath: /models}]
       containers:
         - name: ollama
