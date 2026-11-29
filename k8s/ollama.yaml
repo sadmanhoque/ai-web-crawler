@@ -24,7 +24,12 @@
 # restarts reuse the PVC. Until the pod is Ready, /search/summary answers
 # 503 and the GUI card never appears — search itself is unaffected by design.
 #
-# Note: pin the image to a version tag (not :latest) before prod.
+# Image is PINNED to a version tag (both containers must carry the same
+# tag). Upgrading ollama: bump the tag in both places, `kubectl apply -f
+# k8s/ollama.yaml`, watch the rollout — the model blobs live in the PVC and
+# are version-independent, so no re-pull of the model. Pinned tags also get
+# imagePullPolicy IfNotPresent automatically: no re-pull on node restarts,
+# pull-once on new nodes (GKE scale-out).
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata: {name: ollama-models, namespace: localmind}
@@ -52,7 +57,7 @@ spec:
       # `kubectl logs -l app=ollama -c pull-model`.
       initContainers:
         - name: pull-model
-          image: ollama/ollama:latest
+          image: ollama/ollama:0.40.19
           env: [{name: OLLAMA_MODELS, value: /models}]
           command: ["sh", "-c"]
           args:
@@ -69,7 +74,7 @@ spec:
           volumeMounts: [{name: models, mountPath: /models}]
       containers:
         - name: ollama
-          image: ollama/ollama:latest
+          image: ollama/ollama:0.40.19
           env:
             - {name: OLLAMA_MODELS, value: /models}
           ports: [{containerPort: 11434}]
