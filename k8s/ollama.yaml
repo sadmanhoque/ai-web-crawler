@@ -1,0 +1,75 @@
+# Ollama — in-cluster LLM service (open-weight only).
+#
+# Serves BOTH LLM features from one instance:
+#   - the backend's AI summary card   (POST /search/summary, OLLAMA_URL in
+#                                      ai-web-search localmind-config)
+#   - the crawler's page summaries    (crawler/summarize.py, OLLAMA_URL in
+#                                      k8s/crawler.yaml)
+# Same namespace as everything else, so the service DNS name is `ollama`.
+#
+# PHASE 1 (this file): CPU inference on the regular node pool — no GPU, no
+# dedicated node pool. A 3B model on CPU takes 10-60s per summary; the
+# product tolerates it (separate request, loading card, 60s timeout).
+# PHASE 2 (later, when 24/7 GPU cost is justified): create a GPU node pool
+# and retarget THIS deployment with nodeSelector
+# {cloud.google.com/gke-nodepool: <pool>} + resources.limits
+# {nvidia.com/gpu: "1"}. PVC, service name and every OLLAMA_URL unchanged.
+# See deployment.md section 6.7.
+#
+# Security: Ollama has NO authentication — ClusterIP only, never behind a
+# public LoadBalancer or the ingress.
+#
+# First boot: the initContainer pulls the model (~2 GB) into the PVC (needs
+# cluster internet — the indexer already downloads HF models the same way);
+# restarts reuse the PVC. Until the pod is Ready, /search/summary answers
+# 503 and the GUI card never appears — search itself is unaffected by design.
+#
+# Note: pin the image to a version tag (not :latest) before prod.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: ollama-models, namespace: localmind}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 5Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ollama
+  namespace: localmind
+  labels: {app: ollama}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: ollama}}
+  template:
+    metadata: {labels: {app: ollama}}
+    spec:
+      # Pull the model once into the PVC; `ollama pull` exits 0 when done.
+      initContainers:
+        - name: pull-model
+          image: ollama/ollama:latest
+          env: [{name: OLLAMA_MODELS, value: /models}]
+          command: ["ollama", "pull", "llama3.2:3b"]
+          volumeMounts: [{name: models, mountPath: /models}]
+      containers:
+        - name: ollama
+          image: ollama/ollama:latest
+          env:
+            - {name: OLLAMA_MODELS, value: /models}
+          ports: [{containerPort: 11434}]
+          # /api/tags answers as soon as serve is up; the first /api/generate
+          # after a pod start is slower (weights load from the PVC) — benign.
+          readinessProbe: {httpGet: {path: /api/tags, port: 11434}, periodSeconds: 5}
+          startupProbe: {httpGet: {path: /api/tags, port: 11434}, failureThreshold: 30, periodSeconds: 5}
+          resources:
+            requests: {cpu: 500m, memory: 2Gi}
+            limits: {cpu: "2", memory: 4Gi}
+          volumeMounts: [{name: models, mountPath: /models}]
+      volumes: [{name: models, persistentVolumeClaim: {claimName: ollama-models}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ollama, namespace: localmind}
+spec:
+  selector: {app: ollama}
+  ports: [{port: 11434, targetPort: 11434}]

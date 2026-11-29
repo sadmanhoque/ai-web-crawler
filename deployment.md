@@ -137,6 +137,7 @@ disjoint names. This is the rule that keeps the two-repo split safe.
 | `localmind-crawler` Deployment+Service+HPA | ai-web-crawler | `k8s/crawler.yaml` | API + workers |
 | `localmind-indexer` Deployment (+KEDA) | ai-web-crawler | `k8s/indexer.yaml`, `k8s/indexer-keda.yaml` | embed + upsert |
 | `localmind-search` Deployment+Service | ai-web-crawler | `k8s/search.yaml` | keyword/restore/web slice |
+| `ollama` Deployment+Service+PVC | ai-web-crawler | `k8s/ollama.yaml` | in-cluster LLM (summaries) — Phase 1: CPU, no GPU pool |
 | crawler/indexer/search images | ai-web-crawler | `*/Dockerfile` | built into minikube |
 
 **Do NOT apply** the legacy monolithic server manifests — `k8s-split.yaml`,
@@ -415,8 +416,47 @@ curl -s localhost:6334/collections -H "api-key: ***"                      # [] u
 kubectl -n localmind exec deploy/redis -- redis-cli XLEN index:events     # (integer) 0
 ```
 
+### 6.7 Ollama (in-cluster LLM service — Phase 1: CPU)
+
+The AI summary card (backend `POST /search/summary`) and the crawler's page
+summaries (`crawler/summarize.py`) both call Ollama — open-weight, in-cluster,
+no host install, no GPU, no dedicated node pool:
+
+```bash
+kubectl apply -f k8s/ollama.yaml
+
+# first boot only: the initContainer pulls llama3.2:3b (~2 GB) into the
+# ollama-models PVC; restarts reuse it (needs cluster internet — the indexer
+# already downloads HF models the same way):
+kubectl -n localmind logs -l app=ollama -c pull-model --tail=-1
+kubectl -n localmind rollout status deploy/ollama --timeout=600s
+
+# reachable exactly the way the backend reaches it (no curl in the pod — python):
+kubectl exec -n localmind deploy/localmind-backend -- python -c \
+  "import urllib.request as u; \
+   print(u.urlopen('http://ollama:11434/api/tags', timeout=5).read().decode())"   # "name":"llama3.2:3b"
+```
+
+Both consumers point at it via `OLLAMA_URL` — `http://ollama:11434` in
+`localmind-config` (ai-web-search `configmap.yaml`) and in `k8s/crawler.yaml` —
+so this can be applied at any point (even before Phase 1): until the pod is
+Ready, summaries just 503 and the GUI card never appears; search itself is
+unaffected by design. On a small minikube this is the heaviest new citizen
+(2 Gi memory request) — if memory gets tight, set `SUMMARY_PROVIDER=off` in
+`localmind-config` rather than shrinking it.
+
+**Phase 2 (GPU, when 24/7 GPU cost is justified):** create a GPU node pool,
+then add to THIS deployment only — `nodeSelector:
+{cloud.google.com/gke-nodepool: <pool>}` and `resources.limits:
+{nvidia.com/gpu: "1"}`. The PVC, the service name, and every `OLLAMA_URL`
+stay unchanged. One pod = one whole GPU (no sharing by default); Ollama
+batches concurrent requests inside a single instance, so a replica is a
+throughput step, one GPU each.
+
 **PHASE 2 complete when:** all four Deployments are `Ready`, both `/healthz`
 and `/health` answer, and the crawler's five tables exist in Postgres.
+(`ollama` from 6.7 may still be pulling its model — summaries degrade until
+it is Ready; that does not gate Phase 2.)
 
 ---
 
