@@ -425,7 +425,7 @@ no host install, no GPU, no dedicated node pool:
 ```bash
 kubectl apply -f k8s/ollama.yaml
 
-# first boot only: the initContainer pulls llama3.2:3b (~2 GB) into the
+# first boot only: the initContainer pulls llama3.2:1b (~0.6 GB) into the
 # ollama-models PVC; restarts reuse it (needs cluster internet — the indexer
 # already downloads HF models the same way):
 kubectl -n localmind logs -l app=ollama -c pull-model --tail=-1
@@ -434,7 +434,7 @@ kubectl -n localmind rollout status deploy/ollama --timeout=600s
 # reachable exactly the way the backend reaches it (no curl in the pod — python):
 kubectl exec -n localmind deploy/localmind-backend -- python -c \
   "import urllib.request as u; \
-   print(u.urlopen('http://ollama:11434/api/tags', timeout=5).read().decode())"   # "name":"llama3.2:3b"
+   print(u.urlopen('http://ollama:11434/api/tags', timeout=5).read().decode())"   # "name":"llama3.2:1b"
 ```
 
 Both consumers point at it via `OLLAMA_URL` — `http://ollama:11434` in
@@ -443,7 +443,11 @@ so this can be applied at any point (even before Phase 1): until the pod is
 Ready, summaries just 503 and the GUI card never appears; search itself is
 unaffected by design. On a small minikube this is the heaviest new citizen
 (2 Gi memory request) — if memory gets tight, set `SUMMARY_PROVIDER=off` in
-`localmind-config` rather than shrinking it.
+`localmind-config` rather than shrinking it. The pod's `limits.cpu` (8) is
+the speed lever: Ollama sizes its inference threads from the cgroup CPU
+quota, so summary time scales with that limit and the node's cores (≈5–15 s
+for `llama3.2:1b` on 8) — the cloud equivalent is the inference node pool's
+shape.
 
 **Phase 2 (GPU, when 24/7 GPU cost is justified):** create a GPU node pool,
 then add to THIS deployment only — `nodeSelector:

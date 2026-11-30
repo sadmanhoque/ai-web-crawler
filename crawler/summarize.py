@@ -31,7 +31,7 @@ def summarize(title: str, text: str) -> str:
         resp = requests.post(
             f"{url.rstrip('/')}/api/generate",
             json={
-                "model":   os.getenv("SUMMARY_MODEL", "llama3.2:3b"),
+                "model":   os.getenv("SUMMARY_MODEL", "llama3.2:1b"),
                 "prompt":  PROMPT.format(title=title, text=text),
                 "stream":  False,
                 "options": {"temperature": 0.2, "num_predict": 400},

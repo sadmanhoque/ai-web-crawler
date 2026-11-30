@@ -8,8 +8,9 @@
 # Same namespace as everything else, so the service DNS name is `ollama`.
 #
 # PHASE 1 (this file): CPU inference on the regular node pool — no GPU, no
-# dedicated node pool. A 3B model on CPU takes 10-60s per summary; the
-# product tolerates it (separate request, loading card, 60s timeout).
+# dedicated node pool. llama3.2:1b under the 8-core limit below does a
+# 5-line summary in ~5-15s (separate request, loading card, 60s backend
+# timeout).
 # PHASE 2 (later, when 24/7 GPU cost is justified): create a GPU node pool
 # and retarget THIS deployment with nodeSelector
 # {cloud.google.com/gke-nodepool: <pool>} + resources.limits
@@ -70,7 +71,7 @@ spec:
                 if [ "$i" -ge 60 ]; then echo "ollama serve did not start"; exit 1; fi
                 sleep 2
               done
-              ollama pull llama3.2:3b
+              ollama pull llama3.2:1b
           volumeMounts: [{name: models, mountPath: /models}]
       containers:
         - name: ollama
@@ -82,9 +83,13 @@ spec:
           # after a pod start is slower (weights load from the PVC) — benign.
           readinessProbe: {httpGet: {path: /api/tags, port: 11434}, periodSeconds: 5}
           startupProbe: {httpGet: {path: /api/tags, port: 11434}, failureThreshold: 30, periodSeconds: 5}
+          # The CPU LIMIT is the speed lever: Ollama is Go, and Go sizes
+          # GOMAXPROCS (→ inference threads) from the cgroup CPU quota, so
+          # the model can never use more cores than limits.cpu. Set it to
+          # what inference should get — 8 ≈ 5-15s summaries for llama3.2:1b.
           resources:
-            requests: {cpu: 500m, memory: 2Gi}
-            limits: {cpu: "2", memory: 4Gi}
+            requests: {cpu: "2", memory: 2Gi}
+            limits: {cpu: "8", memory: 6Gi}
           volumeMounts: [{name: models, mountPath: /models}]
       volumes: [{name: models, persistentVolumeClaim: {claimName: ollama-models}}]
 ---
