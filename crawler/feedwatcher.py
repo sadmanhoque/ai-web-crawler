@@ -1,12 +1,17 @@
 """Feed watcher: polls partner feeds (crawl / rss / api), runs each item through
-the ingest gate, and either publishes it to the indexer stream (t0) or archives
-it straight to the vault (t3). See docs/tiering.md.
+the ingest gate, and either publishes it to the indexer stream (hot) or stores
+it straight to cold (keyword row only). See docs/tiering.md.
+
+Every gated page that is kept gets its keyword row in page_stats (title,
+description, keywords) at ingest time — that row is what keeps the page
+searchable in every tier, and what lets the tier bot demote it later without
+a live fetch.
 
 Runs as extra threads inside the crawler app (FEED_WORKERS). It never
 publishes CloseMsg: for partner pages, deletion is the tier bot's job, and a
 'complete' crawl would wipe points the gate intentionally left unindexed.
-Stale partner points (e.g. pages a partner removed) are reclaimed by heat
-decay -> demote, not by crawl finalization.
+Pages a partner removed are dropped by the tier bot when an access tries to
+promote them and the live fetch returns 404/410.
 """
 import hashlib
 import logging
@@ -19,10 +24,13 @@ import requests
 from bs4 import BeautifulSoup
 from sqlalchemy import or_, select
 from shared.config import load_profiles
-from shared.extract import extract_headline, extract_published, extract_sections, parse_dt
+from shared.extract import (extract_headline, extract_meta_description, extract_published,
+                            extract_sections, parse_dt)
 from shared.gate import ingest_gate
-from shared.messages import Depth, PageMsg, Section, get_redis, publish
-from .db import PageArchive, PageStat, Partner, SessionLocal, Site, archive_page, record_event, utcnow
+from shared.keywords import keyword_row
+from shared.messages import DemoteMsg, Depth, PageMsg, Section, get_redis, publish
+from shared.tiers import Tier, parse_tier
+from .db import PageStat, Partner, SessionLocal, Site, record_event, save_page, utcnow
 from .fetch import SiteCrawler, TIMEOUT, UA
 from .registry import upsert_site
 
@@ -62,40 +70,23 @@ def _site_for(partner: Partner) -> Site:
         return site
 
 
-def _known_state(url: str) -> tuple[str | None, bool]:
-    """(content_hash, already_archived) for dedup across polls."""
+def _known_state(url: str) -> tuple[str | None, Tier | None]:
+    """(content_hash, tier) of the page's row, for dedup across polls."""
     with SessionLocal() as s:
         ps = s.get(PageStat, url)
-        if ps:
-            return ps.content_hash, False
-        pa = s.get(PageArchive, url)
-        return (pa.content_hash, True) if pa else (None, False)
+        return (ps.content_hash, parse_tier(ps.tier)) if ps else (None, None)
 
 
 def _duplicate_of(content_hash: str, url: str) -> str | None:
     """Another URL already holding this exact content (syndicated copies)."""
     with SessionLocal() as s:
-        other = s.execute(select(PageStat.url).where(
+        return s.execute(select(PageStat.url).where(
             PageStat.content_hash == content_hash, PageStat.url != url).limit(1)
         ).scalar_one_or_none()
-        if other:
-            return other
-        return s.execute(select(PageArchive.url).where(
-            PageArchive.content_hash == content_hash, PageArchive.url != url).limit(1)
-        ).scalar_one_or_none()
 
 
-def _touch_page_stat(url: str, site_id: int, content_hash: str, title: str | None = None):
-    """Immediate dedup marker: the page is 'known' from this poll on, even
-    before the indexer or the first hit touches it. The title is stamped
-    while it is fresh (keyword search matches on it)."""
-    with SessionLocal() as s:
-        ps = s.get(PageStat, url) or PageStat(url=url, site_id=site_id, hits=0)
-        ps.content_hash, ps.updated_at = content_hash, utcnow()
-        if title:
-            ps.title = title
-        s.merge(ps)
-        s.commit()
+def _collection(partner: Partner) -> str:
+    return partner.collection or load_profiles()[partner.profile].collection
 
 
 def _finish(partner_id: int, status: str, success: bool):
@@ -110,31 +101,49 @@ def _finish(partner_id: int, status: str, success: bool):
 
 
 def handle_item(*, partner: Partner, site: Site, r, url: str, title: str, text: str,
-                published, min_words: int | None, sections: list[Section] | None = None) -> str:
+                published, min_words: int | None, sections: list[Section] | None = None,
+                description: str | None = None) -> str:
     """Gate one discovered item and act. Returns the action for stats."""
     if not url or not text.strip():
         return "skip"
     content_hash = hashlib.sha256(text.encode()).hexdigest()
-    known_hash, already_archived = _known_state(url)
-    if already_archived:
-        return "skip"                                  # vaulted on an earlier poll
+    known_hash, prev = _known_state(url)
     words = len(text.split())
     dup = None if known_hash == content_hash else _duplicate_of(content_hash, url)
     d = ingest_gate(url=url, content_hash=content_hash, published=published, words=words,
                     known_hash=known_hash, duplicate_of=dup,
                     cutoff_days=partner.backfill_cutoff_days, min_words=min_words)
+    if d.action == "skip":
+        log.debug("%s -> skip (%s)", url, d.reason)
+        return "skip"
+
+    now = utcnow()
+    row = keyword_row(url=url, title=title or url, sections=sections, text=text,
+                      meta_description=description)
     if d.action == "index":
+        # New content (or a new version of known content) starts hot, like an
+        # S3 PUT: publish first, then stamp the row — a crash in between just
+        # re-indexes on the next poll (the hash is not stored yet).
         publish(r, PageMsg(
             crawl_id=f"feed:{partner.id}:{uuid.uuid4().hex[:8]}", site_id=site.id,
-            domain=site.domain, profile=partner.profile,
-            collection=partner.collection or load_profiles()[partner.profile].collection,
+            domain=site.domain, profile=partner.profile, collection=_collection(partner),
             url=url, title=title or url, depth=Depth.full,
             sections=sections or [Section(heading=title or url, heading_tag="h1", text=text)]))
-        _touch_page_stat(url, site.id, content_hash, title or None)
-    elif d.action == "archive":
-        archive_page(url, site.id, text, content_hash,
-                     title=title or None, sections=sections)
-        record_event(url, site.id, "archive", to_tier="t3")   # straight to the vault at ingest
+        moved = prev is not None and prev is not Tier.hot
+        save_page(url, site.id, content_hash=content_hash, title=title or url,
+                  tier=Tier.hot.value, last_indexed_at=now,
+                  **({"last_tier_change": now} if moved or prev is None else {}), **row)
+        if moved and prev is not None:                              # content changed upstream
+            record_event(url, site.id, "promote", from_tier=prev.value,
+                         to_tier=Tier.hot.value, ts=now)
+    else:                                                          # "archive": old page
+        save_page(url, site.id, content_hash=content_hash, title=title or url,
+                  tier=Tier.cold.value, last_tier_change=now, **row)
+        if prev is not None and prev is not Tier.cold:
+            # it had vectors (e.g. re-dated upstream): drop them, keep the keyword row
+            publish(r, DemoteMsg(site_id=site.id, collection=_collection(partner), url=url))
+        record_event(url, site.id, "archive", from_tier=prev.value if prev else None,
+                     to_tier=Tier.cold.value, ts=now)              # straight to cold at ingest
     log.debug("%s -> %s (%s)", url, d.action, d.reason)
     return d.action
 
@@ -171,27 +180,29 @@ def parse_feed(root: ET.Element) -> list[tuple[str, str, str, datetime | None]]:
 
 def poll_crawl(partner: Partner, site: Site, r) -> dict:
     """BFS the partner site; every page goes through the gate with the thin
-    floor (full text is available). New/changed pages index at t0, old ones
-    archive to t3, boilerplate is skipped."""
+    floor (full text is available). New/changed pages index hot, old ones
+    go straight to cold, boilerplate is skipped."""
     stats = {"index": 0, "archive": 0, "skip": 0}
     crawler = SiteCrawler(site)
     for url, soup in crawler.pages():
         title, _ = extract_headline(soup)              # before extract_sections (mutates soup)
         published = extract_published(soup)            #  "  "
+        description = extract_meta_description(soup)   #  "  "
         sections = [x for x in extract_sections(soup) if x.text.strip()]
         if not sections:
             stats["skip"] += 1
             continue
         stats[handle_item(partner=partner, site=site, r=r, url=url, title=title or url,
                           text="\n".join(x.text for x in sections), published=published,
-                          min_words=GATE_MIN_WORDS, sections=sections)] += 1
+                          min_words=GATE_MIN_WORDS, sections=sections,
+                          description=description)] += 1
     return stats
 
 
 def poll_rss(partner: Partner, site: Site, r) -> dict:
     """RSS/Atom feed. No thin check: feed items are summaries by design, and
-    the text they carry is what gets indexed (full-text fetch on demand is the
-    tier bot's reactivation job)."""
+    the text they carry is what gets indexed (a full-text fetch happens when
+    the tier bot promotes the page on access)."""
     if not partner.feed_url:
         raise ValueError(f"partner {partner.domain} has no feed_url for rss")
     resp = requests.get(partner.feed_url, headers={"User-Agent": UA}, timeout=TIMEOUT)

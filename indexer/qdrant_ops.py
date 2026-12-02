@@ -63,13 +63,28 @@ def move_site(site_id: int, prof: Profile, src: str, dst: str) -> int:
     return moved
 
 
+def _url_filter(url: str) -> models.Filter:
+    return models.Filter(must=[models.FieldCondition(key="metadata.source_url",
+                                                     match=models.MatchValue(value=url))])
+
+
+def url_points(collection: str, url: str, with_payload: bool = True) -> list:
+    """Every point of one page (all chunks), payload included."""
+    out, offset = [], None
+    while True:
+        pts, offset = client.scroll(collection, scroll_filter=_url_filter(url), limit=256,
+                                    offset=offset, with_payload=with_payload,
+                                    with_vectors=False)
+        out.extend(pts)
+        if offset is None:
+            return out
+
+
 def delete_url_points(collection: str, url: str) -> int:
     """Delete every point of one page (all tiers); returns how many were removed."""
-    flt = models.Filter(must=[models.FieldCondition(key="metadata.source_url",
-                                                    match=models.MatchValue(value=url))])
-    pts, _ = client.scroll(collection, scroll_filter=flt, limit=500,
-                           with_payload=False, with_vectors=False)
-    if not pts:
+    if not client.collection_exists(collection):
         return 0
-    client.delete(collection, models.FilterSelector(filter=flt))
-    return len(pts)
+    n = client.count(collection, count_filter=_url_filter(url), exact=True).count
+    if n:
+        client.delete(collection, models.FilterSelector(filter=_url_filter(url)))
+    return n

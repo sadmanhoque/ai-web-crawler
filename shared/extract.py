@@ -92,6 +92,16 @@ def extract_headline(soup: BeautifulSoup) -> tuple[str, str]:
     return title or h1, text
 
 
+def extract_meta_description(soup: BeautifulSoup) -> str:
+    """<meta name=description> or og:description. Call BEFORE extract_sections."""
+    for key, val in (("name", "description"), ("property", "og:description")):
+        meta = soup.find("meta", attrs={key: val})
+        content = str(meta.get("content") or "").strip() if meta else ""
+        if content:
+            return content
+    return ""
+
+
 def extract_published(soup: BeautifulSoup) -> datetime | None:
     """Best-effort publication date: meta tags, then JSON-LD, then <time datetime>.
     Call BEFORE extract_sections (which decomposes <head>/scripts). None => unknown."""

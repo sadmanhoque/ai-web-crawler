@@ -1,121 +1,111 @@
-"""Keyword fallback over the tiering DB (build order 7, docs/tiering.md).
+"""Keyword leg over the keyword rows in page_stats (docs/tiering.md).
 
-t3 (vault) pages have no vectors — what remains is the page_stats metadata
-row and the archived text in page_archives. This is how they stay findable:
-a plain keyword pass over title, URL and archived text, complementary to
-vector search (which only ever sees t0-t2). Pure query, one DB session, no
-network — the search server calls this for its keyword fallback leg."""
+Every partner page — hot, warm or cold — has a keyword row (title,
+description, keywords). This leg searches all of them, so a page stays
+findable however far it has cooled: for a cold page (no vectors) this is the
+ONLY way it is found; for hot/warm pages it adds lexical recall next to the
+vector search. The search server merges these hits with its vector hits and
+reranks them together.
+
+Postgres: full-text search over the weighted document crawler.db.FTS_DOCUMENT
+(title A > keywords B > description C), GIN-indexed, ranked by ts_rank_cd,
+OR-semantics (more matched terms rank higher). Other databases (the SQLite
+tests): the same weights applied in Python.
+"""
 import re
-from crawler.db import PageArchive, PageStat, SessionLocal, Site
 
-URL_WEIGHT = 3.0      # a term in the URL is a strong signal
-TITLE_WEIGHT = 2.0    # a term in the (archived) title
-TEXT_WEIGHT = 1.0     # a term in the archived body text
-SNIPPET = 90
+from sqlalchemy import text
+
+from crawler.db import FTS_DOCUMENT, PageStat, Partner, SessionLocal, Site, engine
+from shared.config import load_profiles
+from shared.keywords import STOPWORDS, url_terms
+from shared.tiers import parse_tier
+
+TITLE_WEIGHT, KEYWORD_WEIGHT, URL_WEIGHT, DESC_WEIGHT = 3.0, 2.0, 2.0, 1.0
+MAX_TERMS = 12
 
 
 def _terms(query: str) -> list[str]:
-    return [t for t in re.split(r"\W+", query.lower()) if len(t) >= 2]
+    seen = dict.fromkeys(t for t in re.split(r"[^a-z0-9]+", query.lower())
+                         if len(t) >= 2 and t not in STOPWORDS)
+    return list(seen)[:MAX_TERMS]
 
 
-def _score(*fields: str | None, terms: list[str], weights: tuple[float, ...]) -> float:
-    """Per distinct matched term: URL > title > body weight."""
-    score = 0.0
-    for field, w in zip(fields, weights):
-        if not field:
-            continue
-        low = field.lower()
-        score += w * sum(1 for t in terms if t in low)
-    return score
+def _collection(profile: str | None, override: str | None, partner_coll: str | None) -> str | None:
+    if partner_coll:
+        return partner_coll
+    if override:
+        return override
+    try:
+        return load_profiles()[profile or "general"].collection
+    except (KeyError, OSError):
+        return None
 
 
-def _snippet(text: str, terms: list[str]) -> str:
-    """~90 chars around the first term hit (flat, for result display)."""
-    low = text.lower()
-    pos = -1
-    for t in terms:
-        pos = low.find(t)
-        if pos >= 0:
-            break
-    if pos < 0:
-        return text[:SNIPPET].replace("\n", " ")
-    start = max(0, pos - 30)
-    s = text[start:start + SNIPPET].replace("\n", " ")
-    return ("..." if start else "") + s + ("..." if start + SNIPPET < len(text) else "")
+def _result(url, title, description, tier, hits, domain, collection, score) -> dict:
+    return {"url": url, "title": title or url, "snippet": description or "",
+            "tier": parse_tier(tier).value if tier else "hot", "domain": domain,
+            "collection": collection, "hits": hits or 0, "score": round(float(score), 4),
+            "source": "keyword"}
 
 
-def _make_snippet(title: str | None, text: str | None, terms: list[str]) -> str | None:
-    """Body snippet centered on the match; if the term hits the title only,
-    the title IS the snippet."""
-    if text and any(t in text.lower() for t in terms):
-        return _snippet(text, terms)
-    if title and any(t in title.lower() for t in terms):
-        return title
-    return _snippet(text, terms) if text else None
+def _search_postgres(terms: list[str], partner: str | None, limit: int) -> list[dict]:
+    sql = text(f"""
+        SELECT ps.url, ps.title, ps.description, ps.tier, ps.hits,
+               s.domain, s.profile, s.collection_override, p.collection AS partner_collection,
+               ts_rank_cd({FTS_DOCUMENT}, q) AS score
+        FROM page_stats ps
+        JOIN sites s ON s.id = ps.site_id
+        LEFT JOIN partners p ON p.site_id = s.id
+        CROSS JOIN to_tsquery('english', :tsq) AS q
+        WHERE ({FTS_DOCUMENT}) @@ q
+          AND (CAST(:partner AS TEXT) IS NULL OR s.domain = :partner)
+        ORDER BY score DESC, ps.hits DESC, ps.url
+        LIMIT :limit""")
+    with SessionLocal() as s:
+        rows = s.execute(sql, {"tsq": " | ".join(terms), "partner": partner,
+                               "limit": limit}).mappings().all()
+    return [_result(r["url"], r["title"], r["description"], r["tier"], r["hits"], r["domain"],
+                    _collection(r["profile"], r["collection_override"], r["partner_collection"]),
+                    r["score"]) for r in rows]
 
 
-def keyword_search(query: str, *, partner: str | None = None,
-                   limit: int = 20) -> list[dict]:
-    """Keyword matches over indexed pages (page_stats, t0-t2) AND vaulted
-    pages (page_stats at t3 and/or page_archives). A URL present in both
-    tables is reported once: labelled by the page_stats tier (t3 -> vault,
-    snippet from the archived copy; t0-t2 -> indexed). `partner` filters by
-    site/partner domain. Sorted by score, then heat, then url."""
+def _field_score(value: str | None, terms: list[str]) -> int:
+    if not value:
+        return 0
+    words = set(re.split(r"[^a-z0-9]+", value.lower()))
+    return sum(1 for t in terms if t in words)
+
+
+def _search_python(terms: list[str], partner: str | None, limit: int) -> list[dict]:
+    with SessionLocal() as s:
+        q = (s.query(PageStat, Site, Partner)
+             .join(Site, Site.id == PageStat.site_id)
+             .outerjoin(Partner, Partner.site_id == Site.id))
+        if partner:
+            q = q.filter(Site.domain == partner)
+        rows = q.all()
+    out = []
+    for ps, site, p in rows:
+        score = (TITLE_WEIGHT * _field_score(ps.title, terms)
+                 + KEYWORD_WEIGHT * _field_score(ps.keywords, terms)
+                 + URL_WEIGHT * sum(1 for t in terms if t in set(url_terms(ps.url)))
+                 + DESC_WEIGHT * _field_score(ps.description, terms))
+        if score > 0:
+            out.append(_result(ps.url, ps.title, ps.description, ps.tier, ps.hits, site.domain,
+                               _collection(site.profile, site.collection_override,
+                                           p.collection if p else None), score))
+    out.sort(key=lambda r: (-r["score"], -r["hits"], r["url"]))
+    return out[:limit]
+
+
+def keyword_search(query: str, *, partner: str | None = None, limit: int = 20) -> list[dict]:
+    """Keyword matches over every page's keyword row, any tier. Each result:
+    url, title, snippet, tier, domain, collection, hits, score, source."""
     terms = _terms(query)
     if not terms:
         return []
-    with SessionLocal() as s:
-        q = s.query(PageStat, Site).join(Site, Site.id == PageStat.site_id)
-        if partner:
-            q = q.filter(Site.domain == partner)
-        stats = q.all()
-        aq = s.query(PageArchive, Site).join(Site, Site.id == PageArchive.site_id)
-        if partner:
-            aq = aq.filter(Site.domain == partner)
-        archives = aq.all()
-
-    results: dict[str, dict] = {}
-    arch_by_url = {a.url: (a, s) for a, s in archives}
-    for ps, site in stats:
-        arch_row = arch_by_url.get(ps.url, (None, site))[0]
-        if ps.tier == "t3":
-            # demoted: the vectors are gone; the archived copy is the content
-            text = arch_row.text if arch_row else None
-            title = (arch_row.title or ps.title) if arch_row else ps.title
-            score = _score(ps.url, title, text, terms=terms,
-                           weights=(URL_WEIGHT, TITLE_WEIGHT, TEXT_WEIGHT))
-            if score <= 0:
-                continue
-            results[ps.url] = {
-                "url": ps.url, "title": title, "tier": "t3",
-                "heat": round(ps.heat, 3), "source": "vault", "domain": site.domain,
-                "score": round(score, 3),
-                **({"snippet": snip} if (snip := _make_snippet(title, text, terms)) else {}),
-            }
-        else:
-            score = _score(ps.url, ps.title, None, terms=terms,
-                           weights=(URL_WEIGHT, TITLE_WEIGHT, 0.0))
-            if score <= 0:
-                continue
-            results[ps.url] = {
-                "url": ps.url, "title": ps.title, "tier": ps.tier,
-                "heat": round(ps.heat, 3), "source": "indexed", "domain": site.domain,
-                "score": round(score, 3),
-            }
-    for arch, site in archives:
-        if arch.url in results:            # the page_stats row already covers it
-            continue
-        score = _score(arch.url, arch.title, arch.text, terms=terms,
-                       weights=(URL_WEIGHT, TITLE_WEIGHT, TEXT_WEIGHT))
-        if score <= 0:
-            continue
-        snip = _make_snippet(arch.title, arch.text, terms)
-        results[arch.url] = {
-            "url": arch.url, "title": arch.title, "tier": "t3",
-            "heat": 0.0, "source": "vault", "domain": site.domain,
-            "score": round(score, 3),
-            **({"snippet": snip} if snip else {}),
-        }
-    out = sorted(results.values(),
-                 key=lambda r: (-r["score"], -r["heat"], r["url"]))
-    return out[:limit]
+    limit = max(1, min(limit, 100))
+    if engine.dialect.name == "postgresql":
+        return _search_postgres(terms, partner, limit)
+    return _search_python(terms, partner, limit)

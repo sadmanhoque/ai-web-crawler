@@ -4,7 +4,7 @@ from typing import Annotated, Literal, Union
 import redis
 from pydantic import BaseModel, Field, TypeAdapter
 from .config import REDIS_URL, STREAM
-from .tiers import Tier
+from .tiers import Tier, TierField
 
 
 class Depth(str, Enum):
@@ -51,18 +51,19 @@ class MoveMsg(BaseModel):
 
 
 class DemoteMsg(BaseModel):
-    """Tier -> t3: remove the page's vectors from Qdrant. The tier bot has
-    already written the text to page_archives before publishing this."""
+    """Tier -> cold: remove the page's vectors from Qdrant. Its keyword row
+    (page_stats) is already in place, so the page stays searchable."""
     type: Literal["demote"] = "demote"
     site_id: int
     collection: str
     url: str
-    to_tier: Tier = Tier.t3
+    to_tier: TierField = Tier.cold
 
 
 class PromoteMsg(BaseModel):
-    """Tier up: delete the page's old points and re-index the provided
-    sections (fetched by the tier bot) at the target tier."""
+    """Re-embed the provided sections at `to_tier` (hot: every section of a
+    live fetch; warm: one summary section), deleting the page's old points
+    first."""
     type: Literal["promote"] = "promote"
     site_id: int
     domain: str
@@ -70,11 +71,27 @@ class PromoteMsg(BaseModel):
     collection: str
     url: str
     title: str
-    to_tier: Tier
+    to_tier: TierField
     sections: list[Section]
 
 
-Event = Annotated[Union[PageMsg, CloseMsg, MoveMsg, DemoteMsg, PromoteMsg],
+class RetierMsg(BaseModel):
+    """hot -> warm without a live fetch: the indexer summarizes the page
+    from its own hot chunks in Qdrant and replaces them with one summary
+    vector. fallback_text (title + description) is embedded instead when
+    the page has no hot chunks left to summarize."""
+    type: Literal["retier"] = "retier"
+    site_id: int
+    domain: str
+    profile: str
+    collection: str
+    url: str
+    title: str
+    to_tier: TierField = Tier.warm
+    fallback_text: str = ""
+
+
+Event = Annotated[Union[PageMsg, CloseMsg, MoveMsg, DemoteMsg, PromoteMsg, RetierMsg],
                   Field(discriminator="type")]
 _adapter = TypeAdapter(Event)
 

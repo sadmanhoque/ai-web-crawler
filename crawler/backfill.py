@@ -4,13 +4,13 @@ The partner row is created manually (curated set); this job crawls the whole
 site once, through the exact same ingest gate the feed watcher uses
 (crawler/feedwatcher.poll_crawl -> shared/gate.ingest_gate):
 
-  * recent pages  -> PageMsg at t0 (indexed)
-  * old pages     -> straight to the t3 vault (metadata + archived text),
+  * recent pages  -> PageMsg, indexed hot (every chunk embedded)
+  * old pages     -> straight to cold (keyword row only, no vectors),
                      older than the partner's backfill_cutoff_days
   * thin / boilerplate / duplicate pages -> skipped (never indexed)
 
-Idempotent: the gate's unchanged-hash / duplicate / already-archived checks
-make a re-run a no-op, so it is safe to re-point a partner and crawl again.
+Idempotent: the gate's unchanged-hash / duplicate checks make a re-run a
+no-op, so it is safe to re-point a partner and crawl again.
 When the crawl finishes the feed watcher takes over: the partner's poll
 clock is seeded to now, so it does not immediately re-crawl the site.
 

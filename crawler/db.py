@@ -45,19 +45,26 @@ class Site(Base):
 
 
 class PageStat(Base):
-    """Per-page visit counts (fed by POST /hits from your search server) + summary cache."""
+    """One row per known page: visit metering (POST /hits from the search
+    server), the page's tier, and its keyword row — title, description and
+    keywords — which is what keeps a page searchable in EVERY tier (the
+    cold tier has nothing else). See docs/tiering.md."""
     __tablename__ = "page_stats"
     url: Mapped[str] = mapped_column(String(2048), primary_key=True)
     site_id: Mapped[int] = mapped_column(index=True)
-    hits: Mapped[int] = mapped_column(default=0)
+    hits: Mapped[int] = mapped_column(default=0)                     # page opens (clicks)
     impressions: Mapped[int] = mapped_column(default=0)              # appeared in a result set
-    tier: Mapped[str] = mapped_column(String(8), default="t0")       # t0|t1|t2|t3, see shared/tiers.py
-    heat: Mapped[float] = mapped_column(default=0.0)                 # last computed heat score
-    last_accessed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    citations: Mapped[int] = mapped_column(default=0)                # cited by an AI summary
+    tier: Mapped[str] = mapped_column(String(8), default="hot")      # hot|warm|cold, see shared/tiers.py
+    heat: Mapped[float] = mapped_column(default=0.0)                 # DEPRECATED (pre-v2 heat score), unused
+    last_accessed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))   # last click/citation
+    last_indexed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))    # last full (hot) index
     last_tier_change: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     content_hash: Mapped[str | None] = mapped_column(String(64))
-    title: Mapped[str | None] = mapped_column(String(2048))            # filled at index/transition time
-    summary: Mapped[str | None] = mapped_column(Text)
+    title: Mapped[str | None] = mapped_column(String(2048))
+    description: Mapped[str | None] = mapped_column(Text)            # result snippet (meta description / lede)
+    keywords: Mapped[str | None] = mapped_column(Text)               # top terms, shared/keywords.py
+    summary: Mapped[str | None] = mapped_column(Text)                # scheduler's summary cache (non-partner sites)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -91,22 +98,6 @@ class Partner(Base):
                                                  server_default=text("CURRENT_TIMESTAMP"))
 
 
-class PageArchive(Base):
-    """Cold text store for t3 (vault) pages: what vector search no longer
-    holds, kept for restore. Written by the tier bot before demote, and by
-    the ingest gate for pages never vectorized. title/sections let restore
-    re-embed the exact archived copy without a live fetch."""
-    __tablename__ = "page_archives"
-    url: Mapped[str] = mapped_column(String(2048), primary_key=True)
-    site_id: Mapped[int] = mapped_column(index=True)
-    content_hash: Mapped[str | None] = mapped_column(String(64))
-    text: Mapped[str] = mapped_column(Text)
-    title: Mapped[str | None] = mapped_column(String(2048))
-    sections: Mapped[list | None] = mapped_column(JSON, default=None)     # [{heading, heading_tag, text}]
-    tier: Mapped[str] = mapped_column(String(8), default="t3")
-    archived_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-
-
 class TierEvent(Base):
     """Append-only log of tiering actions: transitions (auto bot or manual
     tierctl), restores, and ingest-time archiving straight to the vault.
@@ -118,16 +109,46 @@ class TierEvent(Base):
     ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     url: Mapped[str] = mapped_column(String(2048), index=True)
     site_id: Mapped[int] = mapped_column(index=True)
-    kind: Mapped[str] = mapped_column(String(16))            # promote | demote | restore | archive
+    kind: Mapped[str] = mapped_column(String(16))            # promote | demote | archive | gone
     from_tier: Mapped[str | None] = mapped_column(String(8))
     to_tier: Mapped[str | None] = mapped_column(String(8))
     via: Mapped[str] = mapped_column(String(8), default="auto")     # auto (bot) | manual (tierctl)
     dwell_hours: Mapped[float | None] = mapped_column(Float)        # hours in from_tier before this action
-                                                                     # (restore: hours spent in the vault)
+
+
+# Weighted full-text document over the keyword row (Postgres only). The GIN
+# index and search/keyword.py MUST use this exact expression, or the planner
+# cannot use the index.
+FTS_DOCUMENT = ("setweight(to_tsvector('english', coalesce(title, '')), 'A') || "
+                "setweight(to_tsvector('english', coalesce(keywords, '')), 'B') || "
+                "setweight(to_tsvector('english', coalesce(description, '')), 'C')")
+
+# Additive, idempotent schema upgrades for databases created before tiering
+# v2 (no alembic in this repo). Data migration (tier codes, page_archives ->
+# cold rows) is scripts/migrate_tiering_v2.py.
+_PG_COLUMNS = {
+    "citations": "INTEGER NOT NULL DEFAULT 0",
+    "last_indexed_at": "TIMESTAMPTZ",
+    "description": "TEXT",
+    "keywords": "TEXT",
+}
+_PG_LOCK = 0x6C6D7363          # serializes concurrent replica startups
 
 
 def init_db():
     Base.metadata.create_all(engine)
+    if engine.dialect.name != "postgresql":
+        return
+    with engine.begin() as conn:
+        conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _PG_LOCK})
+        have = set(conn.execute(text(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = 'page_stats' AND table_schema = current_schema()")).scalars())
+        for col, ddl in _PG_COLUMNS.items():
+            if col not in have:
+                conn.execute(text(f"ALTER TABLE page_stats ADD COLUMN {col} {ddl}"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_page_stats_fts "
+                          f"ON page_stats USING GIN (({FTS_DOCUMENT}))"))
 
 
 def record_event(url: str, site_id: int, kind: str, from_tier: str | None = None,
@@ -142,27 +163,20 @@ def record_event(url: str, site_id: int, kind: str, from_tier: str | None = None
         s.commit()
 
 
-def archive_page(url: str, site_id: int, text: str, content_hash: str | None = None,
-                 title: str | None = None, sections: list | None = None):
-    """Write the cold store for a vaulted page (upsert: an existing row is
-    refreshed, so re-demoting a changed page does not leave a stale cold
-    copy). Called by the tier bot before publishing a demote to t3
-    (archive BEFORE delete, see docs/tiering.md) and by the feed watcher's
-    ingest gate for pages never vectorized. sections (shared.messages
-    Section models or plain dicts) are stored so restore can re-embed the
-    exact archived copy."""
-    sec = None
-    if sections:
-        sec = [s.model_dump() if hasattr(s, "model_dump") else dict(s) for s in sections]
+def save_page(url: str, site_id: int, **fields) -> str | None:
+    """Upsert one page_stats row (keyword row + tier fields) in its own
+    session. Returns the row's tier BEFORE the update (None if it is new),
+    so callers know whether vectors existed. Unknown field names raise."""
     with SessionLocal() as s:
-        row = s.get(PageArchive, url)
-        if row is not None:
-            row.text, row.content_hash, row.archived_at = text, content_hash, utcnow()
-            if title is not None:
-                row.title = title
-            if sec is not None:
-                row.sections = sec
-        else:
-            s.add(PageArchive(url=url, site_id=site_id, text=text, content_hash=content_hash,
-                              title=title, sections=sec, tier="t3", archived_at=utcnow()))
+        row = s.get(PageStat, url)
+        prev = row.tier if row is not None else None
+        if row is None:
+            row = PageStat(url=url, site_id=site_id, hits=0, impressions=0, citations=0)
+            s.add(row)
+        for k, v in fields.items():
+            if not hasattr(PageStat, k):
+                raise AttributeError(f"PageStat has no column {k!r}")
+            setattr(row, k, v)
+        row.updated_at = utcnow()
         s.commit()
+        return prev

@@ -1,8 +1,9 @@
-# Search (tiering slice): keyword fallback leg over page_stats/page_archives,
-# /restore (re-embed a vaulted page via the indexer stream), and /web (CSE/Bing
-# union source). Reads the SAME localmind_crawler database and Redis as the
-# crawler — it serves the crawler's tables and publishes PromoteMsg on the
-# indexer stream for restores.
+# Search (tiering slice): keyword leg over every page's keyword row in
+# page_stats (hot, warm AND cold — the only way cold pages are found), /promote
+# (live fetch + re-embed via the indexer stream), and /web (CSE/Bing union
+# source). Reads the SAME localmind_crawler database and Redis as the crawler.
+# The ai-web-search backend calls GET /search on every query
+# (CRAWLER_SEARCH_URL=http://localmind-search).
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: localmind-search, namespace: localmind}
@@ -18,6 +19,8 @@ spec:
           imagePullPolicy: IfNotPresent
           ports: [{containerPort: 8000}]
           env:
+            - {name: PROFILES_FILE, value: /config/profiles.yaml}   # result -> collection
+            - {name: TIERS_FILE, value: /config/tiers.yaml}
             - {name: REDIS_URL, value: "redis://redis:6379/0"}
             - name: DATABASE_URL
               valueFrom: {secretKeyRef: {name: localmind-crawler-pg, key: database-url}}
@@ -35,6 +38,8 @@ spec:
           resources:
             requests: {cpu: 100m, memory: 256Mi}
             limits: {memory: 1Gi}
+          volumeMounts: [{name: config, mountPath: /config}]
+      volumes: [{name: config, configMap: {name: localmind-crawler-config}}]
 ---
 apiVersion: v1
 kind: Service

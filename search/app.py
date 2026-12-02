@@ -1,13 +1,15 @@
-"""Search side: keyword fallback + restore (build order 7, docs/tiering.md).
+"""Search side: keyword leg + on-demand promotion + web leg (docs/tiering.md).
 
-This is the tiering-related slice of the search server: t3 (vault) pages
-have no vectors, so they stay findable through the keyword pass over
-page_stats/page_archives, a surfaced vaulted page can be restored
-(re-embedded from the archived copy) on demand, and the CSE/Bing web
-search leg (search/web.py) is exposed for the union pipeline. The full
-pipeline (Qdrant fan-out + cross-encoder rerank over all legs) lands in
-this service later; these endpoints are what the tiering system requires
-today.
+This is the tiering-related slice of the search server:
+
+  GET  /search    keyword leg over every page's keyword row (hot, warm AND
+                  cold) — how cold pages, which have no vectors, stay
+                  findable. The ai-web-search backend merges these hits with
+                  its vector hits and reranks them together.
+  POST /promote   move a page to a tier now (default hot): live fetch +
+                  re-embed, the same pipeline the tier bot uses on access.
+                  /restore is kept as an alias for older tooling.
+  GET  /web       CSE/Bing web-search leg (search/web.py).
 
 Run (search side, same DATABASE_URL/REDIS_URL as crawler+indexer):
     uvicorn search.app:app
@@ -19,10 +21,10 @@ import os
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-from crawler.db import SessionLocal
-from crawler.tierbot import restore_page
+from crawler.db import PageStat, Partner, SessionLocal, Site
+from crawler.tierbot import transition_page
 from shared.messages import get_redis
-from shared.tiers import Tier
+from shared.tiers import Tier, parse_tier
 
 from .keyword import keyword_search
 from .web import WebSearchError, web_search
@@ -30,9 +32,9 @@ from .web import WebSearchError, web_search
 app = FastAPI(title="search (tiering slice)")
 
 
-class RestoreReq(BaseModel):
+class PromoteReq(BaseModel):
     url: str
-    tier: str = "t0"      # where to re-embed: t0 full (default), t1 lede, t2 stub
+    tier: str = "hot"      # hot (full, default) or warm (summary)
 
 
 @app.get("/health")
@@ -42,31 +44,37 @@ def health():
 
 @app.get("/search")
 def search(q: str, partner: str | None = None, limit: int = 20):
-    """Keyword fallback leg: indexed (t0-t2) + vaulted (t3) pages that
-    match by title/URL/body. The search server merges this with its vector
-    hits before reranking."""
+    """Keyword leg: pages in any tier matching title / keywords / description."""
     return {"query": q, "results": keyword_search(q, partner=partner, limit=limit)}
 
 
+@app.post("/promote")
 @app.post("/restore")
-def restore(body: RestoreReq):
-    """Restore action: re-embed a vaulted page from page_archives (no live
-    fetch). Publishes the PromoteMsg to the indexer stream and re-creates
-    the page_stats row at the target tier; heat then re-tiers it as usual."""
+def promote(body: PromoteReq):
+    """Promote one partner page now (live fetch + re-embed)."""
     try:
-        tier = Tier(body.tier)
+        tier = parse_tier(body.tier)
     except ValueError:
-        raise HTTPException(400, f"tier must be t0, t1 or t2 (got {body.tier!r})")
-    if tier is Tier.t3:
-        raise HTTPException(400, "restore target must be t0, t1 or t2")
+        raise HTTPException(400, f"tier must be hot or warm (got {body.tier!r})")
+    if tier is Tier.cold:
+        raise HTTPException(400, "promote target must be hot or warm")
     with SessionLocal() as db:
-        try:
-            result = restore_page(db=db, r=get_redis(), url=body.url, to_tier=tier)
-        except LookupError as e:
-            raise HTTPException(500, str(e))
-    if result == "no_archive":
-        raise HTTPException(404, f"no vaulted copy for {body.url}")
-    return {"url": body.url, "result": result, "tier": tier.value}
+        ps = db.get(PageStat, body.url)
+        if ps is None:
+            raise HTTPException(404, f"unknown page {body.url}")
+        site = db.get(Site, ps.site_id)
+        partner = (db.query(Partner).filter(Partner.site_id == ps.site_id,
+                                            Partner.enabled.is_(True)).first())
+        if site is None or partner is None:
+            raise HTTPException(409, "tiering applies to enabled partner pages only")
+        frm = parse_tier(ps.tier).value
+        result = transition_page(db=db, r=get_redis(), ps=ps, site=site, partner=partner,
+                                 to_tier=tier, via="manual")
+    if result == "fetch_failed":
+        raise HTTPException(502, f"live fetch failed for {body.url}; page stays {frm}")
+    if result == "gone":
+        raise HTTPException(410, f"{body.url} no longer exists upstream; dropped")
+    return {"url": body.url, "result": result, "from": frm, "tier": tier.value}
 
 
 @app.get("/web")

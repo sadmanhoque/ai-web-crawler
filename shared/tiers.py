@@ -1,9 +1,26 @@
 """Index tier model + pure transition logic (no I/O).
 
-Tiers are an S3-storage-class-style ladder for partner content: the lower
-the tier, the cheaper to store and the less findable by vector search.
-All transition decisions live here so the tier bot, the indexer and the
-tierctl CLI share one implementation (see docs/tiering.md).
+S3 Intelligent-Tiering for partner pages (see docs/tiering.md):
+
+    hot   Frequent Access     every chunk embedded (full vector search)
+    warm  Infrequent Access   one summary vector (LLM or extractive)
+    cold  Archive Instant     no vectors; Postgres keyword row only
+
+Every page, in every tier, keeps its keyword row in page_stats (title,
+description, keywords, full-text index), so no tier is ever unsearchable;
+the tiers only differ in how rich the *vector* representation is.
+
+Like S3 Intelligent-Tiering the policy is driven by **days since last
+access**, not by a popularity score:
+
+  * a page not accessed for `warm_after_days` moves hot -> warm
+  * a page not accessed for `cold_after_days` moves (hot|warm) -> cold
+  * any access (a click or an AI-summary citation) promotes the page
+    straight back to hot on the next tier-bot pass
+
+A never-accessed page counts its idle time from when its content was last
+indexed (S3 counts from upload). All decisions live here so the tier bot,
+tierctl and the tests share one implementation.
 """
 from __future__ import annotations
 
@@ -12,23 +29,43 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from pydantic import BaseModel, ConfigDict
+from typing import Annotated, Any
+
+from pydantic import BaseModel, BeforeValidator, ConfigDict, model_validator
 
 
 class Tier(str, Enum):
-    t0 = "t0"   # full:    all chunk vectors + text
-    t1 = "t1"   # summary: summary/lede chunk vectors only
-    t2 = "t2"   # stub:    one vector (title + h1 + meta description)
-    t3 = "t3"   # vault:   no vectors; Postgres metadata + archived text,
-                #          findable by keyword/title only; restore = re-embed
+    hot = "hot"      # all chunk vectors + text
+    warm = "warm"    # one summary vector
+    cold = "cold"    # no vectors; keyword row in Postgres only
 
 
-TIER_ORDER = [Tier.t0, Tier.t1, Tier.t2, Tier.t3]
+TIER_ORDER = [Tier.hot, Tier.warm, Tier.cold]
 
-# PageMsg.depth describes what was fetched; it maps 1:1 onto the tier a
-# freshly indexed page is stored at. t3 has no depth (nothing is indexed).
-DEPTH_TO_TIER = {"full": Tier.t0, "summary": Tier.t1, "headline": Tier.t2}
-TIER_TO_DEPTH = {t: d for d, t in DEPTH_TO_TIER.items()}
+# Codes written by the previous 4-tier ladder (t0 full, t1 lede, t2 stub,
+# t3 vault). Read-compatible so rows and in-flight stream messages written
+# before the migration still parse; scripts/migrate_tiering_v2.py rewrites
+# them. t2 (one stub vector) maps to warm: it still holds a vector.
+LEGACY_TIERS = {"t0": Tier.hot, "t1": Tier.warm, "t2": Tier.warm, "t3": Tier.cold}
+
+
+def parse_tier(value: Any) -> Tier:
+    """Tier from an enum, a current code or a legacy t0..t3 code."""
+    if isinstance(value, Tier):
+        return value
+    v = str(value).strip().lower()
+    if v in LEGACY_TIERS:
+        return LEGACY_TIERS[v]
+    return Tier(v)
+
+
+# Pydantic field type that accepts legacy codes (stream messages).
+TierField = Annotated[Tier, BeforeValidator(parse_tier)]
+
+# PageMsg.depth describes what was fetched; it maps onto the tier a freshly
+# indexed page is stored at. cold has no depth (nothing is embedded).
+DEPTH_TO_TIER = {"full": Tier.hot, "summary": Tier.warm, "headline": Tier.warm}
+TIER_TO_DEPTH = {Tier.hot: "full", Tier.warm: "summary"}
 
 
 def tier_for_depth(depth: str) -> Tier:
@@ -37,25 +74,22 @@ def tier_for_depth(depth: str) -> Tier:
 
 
 class TierConfig(BaseModel):
-    """Per-partner overrides; the declarative source is config/tiers.yaml
-    (see load_tiers_file / tier_config_for below)."""
-    # Future parameters: the file may declare keys the code does not read
-    # yet; they are kept (extra="allow"), never rejected.
+    """Per-partner tiering parameters; the declarative source is
+    config/tiers.yaml (see load_tiers_file / tier_config_for below)."""
+    # The file may declare keys the code does not read yet; they are kept
+    # (extra="allow"), never rejected.
     model_config = ConfigDict(extra="allow")
 
-    half_life_days: float = 14.0      # heat decay: 0.5 ** (idle_days / half_life)
-    min_dwell_days: float = 14.0      # min time in a tier before auto-DEMOTE
-                                      # (promotion is exempt)
-    view_weight: float = 1.0          # weight of an actual page open
-    impression_weight: float = 0.1    # weight of "appeared in a result set"
-    # Hysteresis: demote floors sit below promote thresholds so a page
-    # hovering near a boundary does not bounce between tiers.
-    t0_floor: float = 20.0            # demote t0->t1 when heat < t0_floor
-    t1_floor: float = 5.0             # demote t1->t2 when heat < t1_floor
-    t2_floor: float = 1.0             # demote t2->t3 when heat < t2_floor
-    t2_promote: float = 10.0          # promote t3->t2 when heat >= t2_promote
-    t1_promote: float = 25.0          # promote t2->t1 when heat >= t1_promote
-    t0_promote: float = 60.0          # promote t1->t0 when heat >= t0_promote
+    warm_after_days: float = 14.0     # idle this long -> hot becomes warm
+    cold_after_days: float = 60.0     # idle this long -> becomes cold
+    promote_on_access: bool = True    # an access brings the page back to hot
+
+    @model_validator(mode="after")
+    def _ordered(self):
+        if self.cold_after_days < self.warm_after_days:
+            raise ValueError(f"cold_after_days ({self.cold_after_days}) must be >= "
+                             f"warm_after_days ({self.warm_after_days})")
+        return self
 
 
 @dataclass
@@ -70,15 +104,15 @@ class TieringFile:
 
 def load_tiers_file(path: str | None = None) -> TieringFile:
     """Read the declarative tiering config (TIERS_FILE env, else the repo's
-    config/tiers.yaml). A missing file falls back to TierConfig() defaults
-    so deployments that predate the file keep working."""
+    config/tiers.yaml). A missing file falls back to TierConfig() defaults."""
     p = path or os.getenv("TIERS_FILE") \
         or str(Path(__file__).resolve().parent.parent / "config" / "tiers.yaml")
     if not os.path.exists(p):
         return TieringFile(defaults_raw=dict(TierConfig().model_dump()),
                            partners={}, path=p)
     import yaml
-    data = yaml.safe_load(open(p)) or {}
+    with open(p) as fh:
+        data = yaml.safe_load(fh) or {}
     defaults_raw: dict = {}
     partners: dict[str, dict] = {}
     for block in data.get("config", []):
@@ -117,44 +151,63 @@ def as_utc(dt: datetime | None) -> datetime | None:
     return dt.replace(tzinfo=timezone.utc)
 
 
-def heat(hits: int, impressions: int, last_accessed_at: datetime | None,
-         half_life_days: float, view_weight: float = 1.0,
-         impression_weight: float = 0.1, now: datetime | None = None) -> float:
-    """Decayed activity score. Never accessed -> 0.0 (a fresh page is hot by
-    default via its t0 start + min dwell, not by age alone)."""
-    last_accessed_at = as_utc(last_accessed_at)
-    if last_accessed_at is None:
-        return 0.0
+def idle_since(last_accessed_at: datetime | None,
+               last_indexed_at: datetime | None) -> datetime | None:
+    """Start of the current idle period: the later of the last access and
+    the last (re)index of the full content. None = no clock to measure."""
+    stamps = [d for d in (as_utc(last_accessed_at), as_utc(last_indexed_at)) if d]
+    return max(stamps) if stamps else None
+
+
+def idle_days(last_accessed_at: datetime | None, last_indexed_at: datetime | None,
+              now: datetime | None = None) -> float | None:
+    start = idle_since(last_accessed_at, last_indexed_at)
+    if start is None:
+        return None
     now = as_utc(now) or datetime.now(timezone.utc)
-    idle_days = max(0.0, (now - last_accessed_at).total_seconds() / 86400)
-    decay = 0.5 ** (idle_days / half_life_days) if half_life_days > 0 else 0.0
-    return (hits * view_weight + impressions * impression_weight) * decay
+    return max(0.0, (now - start).total_seconds() / 86400)
 
 
-def target_tier(score: float, current: Tier, cfg: TierConfig,
+def accessed_since_change(last_accessed_at: datetime | None,
+                          last_tier_change: datetime | None) -> bool:
+    """True when the page was accessed after it last changed tier, i.e. an
+    access the policy has not acted on yet."""
+    acc, chg = as_utc(last_accessed_at), as_utc(last_tier_change)
+    return acc is not None and (chg is None or acc > chg)
+
+
+def target_tier(current: Tier, cfg: TierConfig, *,
+                last_accessed_at: datetime | None,
+                last_indexed_at: datetime | None,
                 last_tier_change: datetime | None,
                 now: datetime | None = None) -> tuple[Tier, str]:
-    """One transition step per evaluation. Demotion is gated by min dwell;
-    promotion is immediate. Returns (tier, reason); tier == current means
-    no transition. Pure function: safe for the tier bot, tierctl dry-run
-    and unit tests alike."""
+    """Where the page should be now. Returns (tier, reason); tier == current
+    means no transition. Pure function: shared by the tier bot, tierctl
+    dry-run and the tests.
+
+      1. promote: accessed since its last tier change and not hot -> hot
+      2. demote:  idle >= cold_after_days -> cold, >= warm_after_days -> warm
+                  (straight to the right tier; a bot that was down for a
+                  while catches up in one pass, as S3 does)
+    Never demotes into a *higher* tier than the current one and never
+    promotes on age alone: only an access brings a page back."""
+    current = parse_tier(current)
     now = as_utc(now) or datetime.now(timezone.utc)
-    last_tier_change = as_utc(last_tier_change)
-    idx = TIER_ORDER.index(current)
-    dwell_ok = last_tier_change is None or \
-        (now - last_tier_change).total_seconds() >= cfg.min_dwell_days * 86400
 
-    if idx > 0:                                   # promote, one step up
-        up = TIER_ORDER[idx - 1]
-        thresholds = {Tier.t2: cfg.t2_promote, Tier.t1: cfg.t1_promote,
-                      Tier.t0: cfg.t0_promote}
-        if score >= thresholds[up]:
-            return up, f"heat {score:.1f} >= {up.value} threshold ({thresholds[up]})"
+    if (cfg.promote_on_access and current is not Tier.hot
+            and accessed_since_change(last_accessed_at, last_tier_change)):
+        return Tier.hot, f"accessed {as_utc(last_accessed_at):%Y-%m-%d %H:%M} UTC while {current.value}"
 
-    if idx < len(TIER_ORDER) - 1 and dwell_ok:    # demote, one step down
-        down = TIER_ORDER[idx + 1]
-        floors = {Tier.t1: cfg.t0_floor, Tier.t2: cfg.t1_floor, Tier.t3: cfg.t2_floor}
-        if score < floors[down]:
-            return down, f"heat {score:.1f} < {down.value} floor ({floors[down]})"
+    idle = idle_days(last_accessed_at, last_indexed_at, now)
+    if idle is None:
+        return current, "no access/index timestamp yet"
+    if idle >= cfg.cold_after_days:
+        desired, rule = Tier.cold, f"idle {idle:.1f}d >= cold_after_days {cfg.cold_after_days:g}"
+    elif idle >= cfg.warm_after_days:
+        desired, rule = Tier.warm, f"idle {idle:.1f}d >= warm_after_days {cfg.warm_after_days:g}"
+    else:
+        return current, f"idle {idle:.1f}d < warm_after_days {cfg.warm_after_days:g}"
 
-    return current, "no transition"
+    if TIER_ORDER.index(desired) > TIER_ORDER.index(current):
+        return desired, rule
+    return current, f"{rule}; already {current.value}"

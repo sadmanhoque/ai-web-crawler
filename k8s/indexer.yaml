@@ -28,6 +28,13 @@ spec:
             # ai-web-search repo's localmind-secrets Secret (same namespace).
             - name: QDRANT_API_KEY
               valueFrom: {secretKeyRef: {name: localmind-secrets, key: qdrant-api-key}}
+            # Warm-tier summaries (RetierMsg, docs/tiering.md): the indexer
+            # summarizes a page from its own hot chunks when it cools to warm.
+            # llm = in-cluster Ollama with an extractive fallback (never fails);
+            # extractive = no model call at all (fast, deterministic).
+            - {name: WARM_SUMMARY, value: "llm"}
+            - {name: OLLAMA_URL, value: "http://ollama:11434"}
+            - {name: SUMMARY_MODEL, value: "llama3.2:1b"}
           livenessProbe: {httpGet: {path: /, port: 8080}, initialDelaySeconds: 120}
           resources:
             requests: {cpu: "2", memory: 3Gi}

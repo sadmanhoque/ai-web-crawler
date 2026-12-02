@@ -18,7 +18,7 @@ from bs4 import BeautifulSoup
 
 import crawler.backfill as backfill
 import crawler.feedwatcher as fw
-from crawler.db import Base, PageArchive, PageStat, Partner, SessionLocal, engine
+from crawler.db import Base, PageStat, Partner, SessionLocal, engine
 
 Base.metadata.create_all(engine)
 
@@ -75,14 +75,14 @@ check("gate split: 1 index / 1 archive / 2 skip",
 check("one PageMsg, for the fresh page",
       len(captured) == 1 and captured[0].url == "/fresh", captured)
 db = SessionLocal()
-arch = db.get(PageArchive, "/old")
-check("old page archived at t3 with its text",
-      arch is not None and arch.tier == "t3" and "containers" in arch.text, arch)
-check("old page NOT indexed (no page_stats row)",
-      db.get(PageStat, "/old") is None)
+old = db.get(PageStat, "/old")
+check("old page stored cold: keyword row only, no PageMsg",
+      old is not None and old.tier == "cold" and "containers" in (old.keywords or "")
+      and old.description and all(m.url != "/old" for m in captured), old)
 ps = db.get(PageStat, "/fresh")
-check("fresh page indexed at t0 with a dedup hash",
-      ps is not None and ps.tier == "t0" and ps.content_hash, ps)
+check("fresh page indexed hot with a dedup hash, keyword row and index clock",
+      ps is not None and ps.tier == "hot" and ps.content_hash
+      and "kubernetes" in (ps.keywords or "") and ps.last_indexed_at is not None, ps)
 db.close()
 
 # idempotent re-run: everything the gate already knows is skipped

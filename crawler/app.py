@@ -4,10 +4,12 @@ import threading
 from contextlib import asynccontextmanager
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select
+from urllib.parse import urlparse
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from shared.config import load_profiles
 from shared.messages import Depth, MoveMsg, get_redis, publish
-from .db import PageArchive, PageStat, SessionLocal, Site, init_db, utcnow
+from .db import PageStat, SessionLocal, Site, init_db, utcnow
 from .feedwatcher import feed_worker_loop
 from .registry import sync_manual, upsert_site
 from .scheduler import worker_loop
@@ -148,35 +150,66 @@ def plan():
 
 class Hit(BaseModel):
     url: str
-    site_domain: str
-    count: int = 1
-    impressions: int = 0     # times served in a result set / AI summary (tiering signal)
+    site_domain: str | None = None   # optional: the url's page_stats row is matched first
+    count: int = 1           # page opens (clicks): an ACCESS
+    impressions: int = 0     # times served in a result set: metered, not an access
+    citations: int = 0       # times cited by an AI summary: an ACCESS
+
+
+def _site_for_hit(s, h: Hit) -> Site | None:
+    """Site row for a hit on a page without a page_stats row yet."""
+    domains = [h.site_domain] if h.site_domain else []
+    host = (urlparse(h.url).hostname or "").lower()
+    if host:
+        domains += [host, host.removeprefix("www."), f"www.{host.removeprefix('www.')}"]
+    for d in dict.fromkeys(x for x in domains if x):
+        site = s.execute(select(Site).where(Site.domain == d)).scalar_one_or_none()
+        if site:
+            return site
+    return None
+
+
+def apply_hits(batch: list[Hit]) -> int:
+    """Meter a batch atomically (SQL-side increments: concurrent batches for
+    the same URL never lose counts). A click or a citation stamps
+    last_accessed_at, which is what the tier bot acts on: any access
+    promotes a warm/cold page back to hot (S3 Intelligent-Tiering).
+    Returns how many hits matched a known site."""
+    now, applied = utcnow(), 0
+    with SessionLocal() as s:
+        for h in batch:
+            accessed = h.count > 0 or h.citations > 0
+            vals = {"hits": PageStat.hits + h.count,
+                    "impressions": PageStat.impressions + h.impressions,
+                    "citations": PageStat.citations + h.citations,
+                    "updated_at": now}
+            if accessed:
+                vals["last_accessed_at"] = now
+            if s.execute(update(PageStat).where(PageStat.url == h.url).values(**vals)).rowcount:
+                applied += 1
+                continue
+            site = _site_for_hit(s, h)
+            if site is None:
+                continue
+            try:
+                with s.begin_nested():
+                    s.add(PageStat(url=h.url, site_id=site.id, hits=h.count,
+                                   impressions=h.impressions, citations=h.citations,
+                                   last_accessed_at=now if accessed else None,
+                                   updated_at=now))
+            except IntegrityError:                  # another request inserted it first
+                s.execute(update(PageStat).where(PageStat.url == h.url).values(**vals))
+            applied += 1
+        s.commit()
+    return applied
 
 
 @api.post("/hits")
 def hits(batch: list[Hit]):
-    """Your search server reports which pages users actually open => drives
-    heat (page opens) and impressions (appearances). A first hit on a vaulted
-    (page_archives) page re-creates its page_stats row at t3, not the t0
-    default, so the tier bot promotes it back up through heat instead of
-    demoting a hot page."""
-    with SessionLocal() as s:
-        for h in batch:
-            site = s.execute(select(Site).where(Site.domain == h.site_domain)).scalar_one_or_none()
-            if not site:
-                continue
-            if s.get(PageStat, h.url) is None and s.get(PageArchive, h.url) is not None:
-                ps = PageStat(url=h.url, site_id=site.id, hits=0, tier="t3")
-            else:
-                ps = s.get(PageStat, h.url) or PageStat(url=h.url, site_id=site.id, hits=0)
-            ps.hits += h.count
-            ps.impressions += h.impressions
-            if h.count:
-                ps.last_accessed_at = utcnow()
-            ps.updated_at = utcnow()
-            s.merge(ps)
-        s.commit()
-    return {"ok": len(batch)}
+    """The search server reports usage: `count` = clicks, `citations` = AI
+    summary citations (both are accesses that drive tiering), `impressions`
+    = appearances in a result set (metering / payouts only)."""
+    return {"ok": len(batch), "applied": apply_hits(batch)}
 
 
 @api.post("/admin/sync-manual")

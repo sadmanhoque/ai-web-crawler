@@ -1,7 +1,7 @@
 """Ingest gate: decides what happens to a partner page at discovery time.
 
-    index   -> publish to the indexer stream (t0, depth full)
-    archive -> straight to the vault (t3): no vectors, text in page_archives
+    index   -> publish to the indexer stream (hot, depth full)
+    archive -> straight to cold: no vectors, keyword row in page_stats only
     skip    -> not ingested at all (boilerplate, thin, unchanged, duplicate)
 
 Pure function, shared by the feed watcher (build order 3) and the backfill
@@ -33,7 +33,7 @@ def ingest_gate(*, url: str, content_hash: str, published: datetime | None = Non
     """Check order: unchanged -> boilerplate -> thin -> age -> duplicate.
     `min_words=None` disables the thin check (feed items are summaries by
     design; only full-page crawls get the floor). Unknown publication date
-    is treated as fresh (safe default: index now, archive later via heat)."""
+    is treated as fresh (safe default: index now, cool down later by idle time)."""
     now = as_utc(now) or datetime.now(timezone.utc)
 
     if known_hash and known_hash == content_hash:

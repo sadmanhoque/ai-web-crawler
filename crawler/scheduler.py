@@ -13,7 +13,7 @@ from . import policy
 from .db import PageStat, Partner, SessionLocal, Site, utcnow
 from .fetch import SiteCrawler
 from .registry import compute_next
-from .summarize import summarize
+from shared.summarize import summarize
 
 log = logging.getLogger("scheduler")
 LEASE = timedelta(hours=2)      # if a pod dies mid-crawl, the site is retried after the lease

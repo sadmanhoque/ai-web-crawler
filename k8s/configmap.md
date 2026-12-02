@@ -14,10 +14,12 @@ kubectl create configmap localmind-crawler-config \
 # which the ai-web-search repo owns in this namespace with a different key
 # set).
 #   admin-token     Bearer token for the crawler's /hits + /admin/* API
-#                   (empty = auth disabled — dev only)
+#                   (empty = auth disabled — dev only). The ai-web-search
+#                   backend reads the same key (CRAWLER_ADMIN_TOKEN) to
+#                   report clicks / citations / impressions to /hits.
 #   cse-api-key / cse-cx / bing-api-key
 #                   web-search leg (search/web.py); empty = /web returns 400
-# Note: page summaries (crawler/summarize.py) use a LOCAL Ollama model
+# Note: page summaries (shared/summarize.py) use a LOCAL Ollama model
 # (OLLAMA_URL / SUMMARY_MODEL envs in k8s/crawler.yaml) — open-weight only,
 # no key needed. The former anthropic-key entry is obsolete (harmless to
 # leave in an already-created Secret).

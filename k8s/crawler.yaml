@@ -34,12 +34,16 @@ spec:
             # which owns a different key set in this same namespace.
             - name: ADMIN_TOKEN
               valueFrom: {secretKeyRef: {name: localmind-crawler-secret, key: admin-token}}
-            # Page summaries (crawler/summarize.py) — open-weight only: the
+            # Page summaries (shared/summarize.py) — open-weight only: the
             # in-cluster Ollama deployment (k8s/ollama.yaml), no API key. If
             # Ollama is down the crawler falls back to an extractive summary
             # (never fails).
             - {name: OLLAMA_URL, value: "http://ollama:11434"}
             - {name: SUMMARY_MODEL, value: "llama3.2:1b"}
+            # Tier bot pass interval (docs/tiering.md). Also how quickly an
+            # access promotes a warm/cold page back to hot. With several
+            # replicas only one runs each pass (Postgres advisory lock).
+            - {name: TIER_EVAL_MINUTES, value: "10"}
           readinessProbe: {httpGet: {path: /healthz, port: 8000}}
           livenessProbe: {httpGet: {path: /healthz, port: 8000}, initialDelaySeconds: 20}
           resources:

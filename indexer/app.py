@@ -10,10 +10,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from qdrant_client import models
 from shared.config import DEAD_STREAM, GROUP, STREAM, load_profiles
-from shared.messages import (CloseMsg, DemoteMsg, MoveMsg, PageMsg, PromoteMsg,
-                             get_redis, parse_event)
-from shared.tiers import TIER_TO_DEPTH, Tier, tier_for_depth
-from .qdrant_ops import client, delete_url_points, ensure_collection, move_site, site_filter
+from shared.messages import (CloseMsg, DemoteMsg, MoveMsg, PageMsg, PromoteMsg, RetierMsg,
+                             Section, get_redis, parse_event)
+from shared.summarize import summarize
+from shared.tiers import TIER_TO_DEPTH, Tier, parse_tier, tier_for_depth
+from .qdrant_ops import (client, delete_url_points, ensure_collection, move_site, site_filter,
+                         url_points)
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("indexer")
@@ -45,6 +47,7 @@ def _index_sections(*, url, title, sections, site_id, domain, profile, collectio
                   "heading_tag": sec.heading_tag, "preview": sec.text[:150],
                   "site_id": site_id, "domain": domain, "profile": profile,
                   "depth": depth_label, "tier": tier.value,
+                  "section_index": si, "chunk_index": ci,
                   "crawled_at": now, "embedding_model": prof.embedding_model}
             if crawl_id:
                 md["crawl_id"] = crawl_id
@@ -57,6 +60,10 @@ def _index_sections(*, url, title, sections, site_id, domain, profile, collectio
 
 
 def handle_page(r, m: PageMsg):
+    if m.crawl_id.startswith("feed:"):
+        # Partner pages never get a finalizing CloseMsg: replace the page's
+        # points here so a changed (shorter) page leaves no stale chunks.
+        delete_url_points(m.collection, m.url)
     _index_sections(url=m.url, title=m.title, sections=m.sections, site_id=m.site_id,
                     domain=m.domain, profile=m.profile, collection=m.collection,
                     tier=tier_for_depth(m.depth.value), depth_label=m.depth.value,
@@ -68,8 +75,8 @@ def handle_page(r, m: PageMsg):
 
 
 def handle_promote(r, m: PromoteMsg):
-    if m.to_tier is Tier.t3:                    # t3 has no depth; only demote goes there
-        raise ValueError(f"invalid promote to t3 for {m.url}")
+    if m.to_tier is Tier.cold:                  # cold has no vectors; only demote goes there
+        raise ValueError(f"invalid promote to cold for {m.url}")
     delete_url_points(m.collection, m.url)      # drop old tier's points first
     _index_sections(url=m.url, title=m.title, sections=m.sections, site_id=m.site_id,
                     domain=m.domain, profile=m.profile, collection=m.collection,
@@ -79,8 +86,44 @@ def handle_promote(r, m: PromoteMsg):
 
 
 def handle_demote(r, m: DemoteMsg):
-    n = delete_url_points(m.collection, m.url)  # text already in page_archives
+    n = delete_url_points(m.collection, m.url)  # keyword row stays in page_stats
     log.info("demoted %s to %s, removed %d points", m.url, m.to_tier.value, n)
+
+
+def handle_retier(r, m: RetierMsg):
+    """hot -> warm from the page's own chunks: summarize the hot text,
+    replace every point of the page with ONE summary vector. Idempotent: a
+    redelivered message finds only warm points and does nothing."""
+    if m.to_tier is not Tier.warm:
+        raise ValueError(f"retier only targets warm (got {m.to_tier.value}) for {m.url}")
+    if not client.collection_exists(m.collection):
+        log.warning("retier %s: collection %s missing, nothing to summarize", m.url, m.collection)
+        return
+    pts = url_points(m.collection, m.url)
+    hot = [p for p in pts if parse_tier((p.payload or {}).get("metadata", {}).get("tier", "hot"))
+           is Tier.hot]
+    if pts and not hot:
+        log.info("retier %s: already warm, skipping", m.url)
+        return
+
+    def order(p):
+        md = (p.payload or {}).get("metadata", {})
+        return (md.get("section_index", 0), md.get("chunk_index", 0))
+    body = "\n".join((p.payload or {}).get("page_content", "") for p in sorted(hot, key=order))
+    summary = summarize(m.title, body).strip() if body.strip() else ""
+    text = summary or m.fallback_text.strip()
+    delete_url_points(m.collection, m.url)
+    if not text:
+        log.warning("retier %s: no text to summarize and no fallback; vectors removed", m.url)
+        return
+    _index_sections(url=m.url, title=m.title,
+                    sections=[Section(heading=m.title, heading_tag="summary", text=text)],
+                    site_id=m.site_id, domain=m.domain, profile=m.profile,
+                    collection=m.collection, tier=Tier.warm,
+                    depth_label=TIER_TO_DEPTH[Tier.warm],
+                    now=datetime.now(timezone.utc).isoformat())
+    log.info("retiered %s to warm (%d hot chunks -> 1 summary, %d chars)",
+             m.url, len(hot), len(text))
 
 
 def handle_close(r, m: CloseMsg):
@@ -115,7 +158,8 @@ def process(r, mid: str, fields: dict):
         for attempt in range(3):
             try:
                 {"page": handle_page, "close": handle_close, "move": handle_move,
-                 "promote": handle_promote, "demote": handle_demote}[ev.type](r, ev)
+                 "promote": handle_promote, "demote": handle_demote,
+                 "retier": handle_retier}[ev.type](r, ev)
                 break
             except Exception:
                 if attempt == 2:
