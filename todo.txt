@@ -34,3 +34,112 @@ Search result performance needs to be more optimized. Currently there's a small 
     and then rank the search results based on that. One caveat is this might already be happening.
     More testing and investigation is required for this, that's what sets this project apart from
     google.
+
+The search API its using right now might apparently be shut down? Pretty sure there's gonna be some
+    alternative though, check.
+
+
+Debugging issues identified by qwen:
+
+I went through both repos without changing any files. I also ran the crawler's 11 test scripts in a temporary environment: all 183 checks pass when each script is run on its own. Running them together with pytest fails during collection, because the scripts share one SQLite database and run at import time.
+
+The main problem: the two repos don't talk to each other
+The crawler is built around signals and endpoints that the search backend never uses. The backend has no reference to the crawler at all (I grepped app/ and frontend/):
+
+#
+Problem
+Why it matters
+1	The backend never calls the crawler's POST /hits.	Tiering depends on clicks and citations. With none coming in, every partner page goes warm after 14 days and cold after 60, and cold means its vectors are deleted. Within about 2 months, partner content disappears from vector search.
+2	The backend never calls localmind-search /search, the keyword search.	Cold pages can only be found by keyword, so once they go cold they can't be found at all. The comments in k8s/search.yaml and k8s/configmap.md say the backend calls it. It doesn't.
+3	The backend embeds every query with bge-base (768 dimensions). The crawler's news profile uses bge-small (384).	Searching the news collection will fail with a vector dimension error. Since route_query falls back to collections[0], whether you hit this depends on collection order.
+4	Query routing looks for aws_docs, but the crawler creates docs, general, encyclopedia and news. Each search only queries one collection.	Most indexed content never shows up for a given query. You need to query all the collections the user can access (each with its own embedding model) and merge the results.
+5	The web-search part of the crawler is dead. Bing Search APIs were retired on 11 Aug 2025. Google's Custom Search JSON API is closed to new customers and shuts down on 1 Jan 2027, about 30 days from now.	search/web.py also has bugs that the tests lock in: Bing results use webUrl (the real field is url), and Google is called with page= (the real parameter is start=). You'll need a different provider; Brave Search API is one option, but check current terms first.
+6	Timeouts don't line up: ingress proxy-read-timeout is 30s, the backend's summary timeout is 60s, the frontend waits 90s.	On a CPU model, a slow AI summary gets cut off at 30s.
+7	The ollama provider never gets SYSTEM_PROMPT; only the OpenAI path sends it.	The default model is never told to use only the sources or to cite them.
+Correctness
+Problem
+Where
+After a backfill, last_poll_at is set to now, which counts as "due" straight away. The feed watcher re-crawls the whole site right away, though the docs say it won't. New partner rows also get picked up within 15s, so the backfill races the feed watcher.	crawler/backfill.py:49, feedwatcher.claim_due_partner
+Crawl-type partners get a full crawl (up to max_pages) every 30 minutes, because poll_interval_minutes defaults to 30.	feedwatcher.poll_crawl
+The crawl lease is 2 hours with no renewal. docs.aws.amazon.com (5000 pages, JavaScript rendering) can run longer, so a second worker claims the same site and both crawls delete each other's points when they finish.	scheduler.py:19
+The feed lease is 10 minutes, with the same problem for bigger partner sites.	feedwatcher.py:38
+Each tier pass loads every partner page into memory and fetches pages one at a time. That's fine now but won't scale; it needs batching.	tierbot.plan_pass
+Each feed page creates its own crawl:feed:* key in Redis with a 7-day expiry, for no purpose.	indexer/app.py:71
+Stripe trialing doesn't count as active. Webhook events aren't de-duplicated or ordered, so an older "updated" event can undo a "deleted". The webhook sends email over SMTP synchronously, so an SMTP error returns a 500 after the database commit, Stripe retries, and the user gets duplicate emails.	entitlements.py, billing_routes.py
+/billing/collections returns nothing under the site-wide subscription model, because localmind isn't a Qdrant collection. The frontend doesn't use it any more; only the smoke-test docs do.	billing_routes.py:84
+The partners page scrolls every point in every Qdrant collection each minute. Read it from the crawler's partners table instead.	search_routes._scan_partners
+setup_collections.py calls recreate_collection("general"), which wipes the crawler's general collection. ingest.py writes a different payload shape into the same collections. Retire both.	dev-env root
+Security
+The crawler's authentication is switched off when ADMIN_TOKEN is empty, and the deploy docs set it to CHANGEME. The admin-key comparisons in both repos aren't constant-time.
+localmind-search has no authentication, but /promote triggers a live fetch and re-embed, so anyone who can reach it can trigger work.
+There's no NetworkPolicy anywhere. Ollama, Redis and Qdrant are open to every pod, and the crawler can make requests into the cluster (SSRF).
+The upload endpoint /admin/upload writes to HTML_ROOT / upload.filename, so a filename like ../... can escape the folder. /open-file checks paths with startswith instead of is_relative_to.
+CORS defaults to *. Login tokens are stored in localStorage with no Content-Security-Policy. Login has no rate limiting, and email verification is never required.
+Infrastructure and repo hygiene
+There are no backups, even in prod. cngp.yaml defines an ObjectStore, but the Cluster has no spec.plugins block and there's no ScheduledBackup.
+Both cngp.yaml and namespace.yaml declare the localmind namespace.
+The backend and frontend autoscalers have minReplicas: 2, which undoes the "scale to 1" step in deployment.md §5.2.
+The backend autoscaler also scales on memory, which doesn't make sense for a pod that holds ML models in memory.
+Images use :latest with IfNotPresent. Dependencies aren't pinned. There are no database migrations; startup relies on create_all.
+Tracked in git when they shouldn't be:
+ai-web-search: GCP-terraform/terraform.tfstate, .backup and .tfvars (the state contains cluster credentials).
+ai-web-search: dev-env/readme.md, which has your local Postgres password in plain text.
+ai-web-search: dev-env/todo.txt, which has phone numbers.
+ai-web-search: secrets.dev.yaml, which has a real Stripe test key.
+ai-web-crawler: 16 .pyc files, including a leftover radar.cpython-312.pyc.
+Add .pytest_cache/ to the crawler's .gitignore.
+Out-of-date documentation
+The crawler code moved to tiering v2: three tiers (hot/warm/cold) based on days since the last access, no page_archives table, and promotion by live fetch. Most of the docs still describe v1: tiers t0–t3, a "heat" score with hysteresis and minimum dwell time, and restore from the archive.
+
+ai-web-crawler
+
+README.md: the diagram, the Tiers and Ingest gate sections, /hits (no mention of citations; still says a hit "re-creates the row at t3"), the Search app section (no /promote, /restore described as re-embedding from page_archives, and "no Dockerfile yet" although search/Dockerfile and k8s/search.yaml exist), the tierctl list (heat is now explain; the --tier values changed), the "~29-min half-life" description of smoke-fast.yaml, and the Behaviours section.
+docs/tiering.md: the whole document is v1. The bot's default interval is given as 60 minutes; the code says 10. The migration notes still use page_archives.
+docs/smoke-testing.md: all of it. The expected tiers, page_archives queries, heat arithmetic and the smoke-fast.yaml contents don't match; the real file only has warm_after_days and cold_after_days.
+deployment.md:
+The glossary (heat, tiers, restore) is v1.
+§6.7 and k8s/ollama.yaml point to crawler/summarize.py; it's shared/summarize.py.
+§6.7 says the model is ~0.6 GB, ollama.yaml says ~2 GB.
+It says "five tables"; there are four.
+The §9.5 example response is missing applied.
+The C-7 error text doesn't match the code.
+§5.2's "scale to 1" is undone by the autoscalers.
+Code comments: k8s/redis.yaml (mentions page_archives), search/Dockerfile (mentions restore_page).
+adding-new-partners.txt contains a pasted chat transcript.
+ai-web-search/dev-env
+
+smoke_tests/*.md: written for per-collection subscriptions (aws_docs, general, /billing/collections). The app now has one site-wide localmind subscription.
+backend-deployment.yaml: says the secrets are "SOPS-encrypted, see secrets.template.yaml". There's no SOPS, and the file is secrets.prod.template.yaml.
+cngp.yaml header:
+It tells you to apply cnpg-cluster.yaml, which doesn't exist.
+It refers to a "spec.plugins above" that isn't there.
+It refers to a "Deployment snippet at the bottom" that isn't there.
+It claims the backend reads the uri key; it builds the URL from the PG* variables.
+qdrant-values.local.yaml says the key comes from localmind-secrets; it actually comes from qdrant-secret.
+email_utils.py points to deployment-notes.md (missing). db.py mentions auth.py (gone).
+config.py defaults FRONTEND_URL to port 8081 while everything else uses 8080. HTML_ROOT is html_files but the repo folder is html-files.
+frontend/app.js:701 tells users to check logs with -l app=localmind -c app, which are the old monolith labels.
+github-deploy.yaml (already marked shelved) still applies hpa.yaml/pdb.yaml, which no longer exist.
+dev-env/todo.txt: the email item is already done; the SMTP code exists and just needs EMAIL_ENABLED=true plus credentials.
+Your todo items
+Heat formula explanation: no longer needed. Heat was removed in v2; the docs explaining it are what's out of date. The current rule is simple: a page goes warm after 14 days idle, cold after 60 days, and any click or citation brings it back to hot.
+Off-site backup: add spec.plugins and a ScheduledBackup to cngp.yaml, pointed at a bucket in a separate GCP project. For Qdrant, a CronJob calling the snapshot API would do. It's lower priority, as you guessed: hot pages can be rebuilt by re-crawling, and cold pages live in Postgres.
+qdrant-secret literal key: it's dev-only. For prod, generate one random key, store it as a single GitHub secret, and add qdrant-secret to secrets.prod.template.yaml so both secrets are built from it.
+Python modules for the ingest step: this doesn't affect prod. ingest.py and seed_test_user.py are scripts you run on your own machine, and ingest.py duplicates what the crawler does. Drop it. seed_test_user.py only needs requests.
+Search ranking: there's no Bing and no ranking agent today. The backend takes the top 20 vector matches from one collection, filters them at cosine similarity 0.45, and reranks them with a small MiniLM cross-encoder down to 10. The LLM only writes the summary. A sensible order:
+Build an evaluation set of labelled queries.
+Search all collections, each with its own embedding model.
+Merge in the keyword results using reciprocal rank fusion.
+Use a stronger reranker.
+Add an LLM step that rewrites the query or works out what the user is after.
+Namespace warning: it's harmless and appears once, because the namespace was first created imperatively. Removing the duplicate Namespace from cngp.yaml tidies it up.
+Slow backend build: CPU-only torch and layer ordering are already in place, so a code-only change shouldn't reinstall packages. If it still does, the build cache isn't being reused.
+Suggested fix order
+Wire the backend to /hits and to keyword search, and switch off the tier bot (TIER_BOT=0) until that's done.
+Search across all collections with per-collection embedding models.
+Line up the timeouts and pass the system prompt to Ollama.
+Pick a web-search provider to replace Bing/Google.
+Turn on backups and take the tfstate and password files out of git.
+Security fixes: crawler auth, NetworkPolicies, upload path.
+Fix the leases and the backfill polling bug.
+Rewrite the README, tiering.md and smoke-testing.md for v2.
