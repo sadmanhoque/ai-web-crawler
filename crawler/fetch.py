@@ -3,9 +3,10 @@ import urllib.robotparser
 from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import urldefrag, urljoin, urlparse
+from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
+from shared.urls import canonical_url
 
 UA = "LocalMind-Crawler/2.0 (private search tool)"
 TIMEOUT = 15
@@ -15,7 +16,9 @@ SKIP_PATTERNS = ["/cdn-cgi/", "/wp-admin/", "/wp-login", "?replytocom=", "?share
 
 
 def normalise(url: str) -> str:
-    return urldefrag(url)[0].rstrip("/")
+    # canonical_url: https scheme, no fragment, no tracking params
+    # (shared/urls.py); the trailing slash is crawl-side behaviour.
+    return canonical_url(url).rstrip("/") or url
 
 
 def in_scope(url: str, start: str) -> bool:

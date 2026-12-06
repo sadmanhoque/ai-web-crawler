@@ -14,6 +14,7 @@ from shared.messages import (CloseMsg, DemoteMsg, MoveMsg, PageMsg, PromoteMsg, 
                              Section, get_redis, parse_event)
 from shared.summarize import summarize
 from shared.tiers import TIER_TO_DEPTH, Tier, parse_tier, tier_for_depth
+from shared.urls import canonical_url
 from .qdrant_ops import (client, delete_url_points, ensure_collection, move_site, site_filter,
                          url_points)
 
@@ -34,6 +35,7 @@ def embed(model_name: str, texts: list[str]) -> list[list[float]]:
 
 def _index_sections(*, url, title, sections, site_id, domain, profile, collection,
                     tier, depth_label, now, crawl_id=None):
+    url = canonical_url(url)       # payload + point id under one canonical string
     prof = load_profiles()[profile]
     ensure_collection(collection, prof)
     splitter = RecursiveCharacterTextSplitter(chunk_size=prof.chunk_size,

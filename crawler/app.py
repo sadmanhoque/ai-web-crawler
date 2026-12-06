@@ -9,6 +9,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from shared.config import load_profiles
 from shared.messages import Depth, MoveMsg, get_redis, publish
+from shared.urls import canonical_url
 from .db import PageStat, SessionLocal, Site, init_db, utcnow
 from .feedwatcher import feed_worker_loop
 from .registry import sync_manual, upsert_site
@@ -178,6 +179,7 @@ def apply_hits(batch: list[Hit]) -> int:
     now, applied = utcnow(), 0
     with SessionLocal() as s:
         for h in batch:
+            url = canonical_url(h.url)        # one webpage, one row, ever
             accessed = h.count > 0 or h.citations > 0
             vals = {"hits": PageStat.hits + h.count,
                     "impressions": PageStat.impressions + h.impressions,
@@ -185,7 +187,7 @@ def apply_hits(batch: list[Hit]) -> int:
                     "updated_at": now}
             if accessed:
                 vals["last_accessed_at"] = now
-            if s.execute(update(PageStat).where(PageStat.url == h.url).values(**vals)).rowcount:
+            if s.execute(update(PageStat).where(PageStat.url == url).values(**vals)).rowcount:
                 applied += 1
                 continue
             site = _site_for_hit(s, h)
@@ -193,12 +195,12 @@ def apply_hits(batch: list[Hit]) -> int:
                 continue
             try:
                 with s.begin_nested():
-                    s.add(PageStat(url=h.url, site_id=site.id, hits=h.count,
+                    s.add(PageStat(url=url, site_id=site.id, hits=h.count,
                                    impressions=h.impressions, citations=h.citations,
                                    last_accessed_at=now if accessed else None,
                                    updated_at=now))
             except IntegrityError:                  # another request inserted it first
-                s.execute(update(PageStat).where(PageStat.url == h.url).values(**vals))
+                s.execute(update(PageStat).where(PageStat.url == url).values(**vals))
             applied += 1
         s.commit()
     return applied

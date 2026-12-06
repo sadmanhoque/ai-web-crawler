@@ -2,6 +2,7 @@ import os
 from datetime import datetime, timezone
 from sqlalchemy import JSON, DateTime, Float, String, Text, create_engine, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from shared.urls import canonical_url
 
 engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
 SessionLocal = sessionmaker(engine, expire_on_commit=False)
@@ -135,6 +136,29 @@ _PG_COLUMNS = {
 _PG_LOCK = 0x6C6D7363          # serializes concurrent replica startups
 
 
+# One row per SITE: the rollup of its pages' metering. This is the table
+# for partner-level reporting ("how is aws.amazon.com doing?") — page_stats
+# itself stays per-page because the tier bot, the cold tier's keyword rows
+# and the indexer's content tracking need page granularity. Idempotent
+# CREATE OR REPLACE: every startup and every fresh deployment has it.
+SITE_STATS_VIEW = """
+CREATE OR REPLACE VIEW site_stats AS
+SELECT s.id        AS site_id,
+       s.domain    AS domain,
+       COUNT(ps.url)              AS pages,
+       COALESCE(SUM(ps.hits), 0)        AS hits,
+       COALESCE(SUM(ps.impressions), 0) AS impressions,
+       COALESCE(SUM(ps.citations), 0)   AS citations,
+       MAX(ps.last_accessed_at)         AS last_accessed_at,
+       COUNT(ps.url) FILTER (WHERE ps.tier = 'hot')  AS hot_pages,
+       COUNT(ps.url) FILTER (WHERE ps.tier = 'warm') AS warm_pages,
+       COUNT(ps.url) FILTER (WHERE ps.tier = 'cold') AS cold_pages
+FROM sites s
+LEFT JOIN page_stats ps ON ps.site_id = s.id
+GROUP BY s.id, s.domain
+"""
+
+
 def init_db():
     Base.metadata.create_all(engine)
     if engine.dialect.name != "postgresql":
@@ -149,6 +173,7 @@ def init_db():
                 conn.execute(text(f"ALTER TABLE page_stats ADD COLUMN {col} {ddl}"))
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_page_stats_fts "
                           f"ON page_stats USING GIN (({FTS_DOCUMENT}))"))
+        conn.execute(text(SITE_STATS_VIEW))
 
 
 def record_event(url: str, site_id: int, kind: str, from_tier: str | None = None,
@@ -165,8 +190,11 @@ def record_event(url: str, site_id: int, kind: str, from_tier: str | None = None
 
 def save_page(url: str, site_id: int, **fields) -> str | None:
     """Upsert one page_stats row (keyword row + tier fields) in its own
-    session. Returns the row's tier BEFORE the update (None if it is new),
-    so callers know whether vectors existed. Unknown field names raise."""
+    session. The url is canonicalised (shared/urls.py) so one webpage is
+    always one row, however it was fetched. Returns the row's tier BEFORE
+    the update (None if it is new), so callers know whether vectors
+    existed. Unknown field names raise."""
+    url = canonical_url(url)
     with SessionLocal() as s:
         row = s.get(PageStat, url)
         prev = row.tier if row is not None else None

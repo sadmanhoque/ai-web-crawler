@@ -28,6 +28,7 @@ from shared.extract import (extract_headline, extract_meta_description, extract_
                             extract_sections, parse_dt)
 from shared.gate import ingest_gate
 from shared.keywords import keyword_row
+from shared.urls import canonical_url
 from shared.messages import DemoteMsg, Depth, PageMsg, Section, get_redis, publish
 from shared.tiers import Tier, parse_tier
 from .db import PageStat, Partner, SessionLocal, Site, record_event, save_page, utcnow
@@ -106,6 +107,7 @@ def handle_item(*, partner: Partner, site: Site, r, url: str, title: str, text: 
     """Gate one discovered item and act. Returns the action for stats."""
     if not url or not text.strip():
         return "skip"
+    url = canonical_url(url)      # one webpage, one row, ever
     content_hash = hashlib.sha256(text.encode()).hexdigest()
     known_hash, prev = _known_state(url)
     words = len(text.split())
