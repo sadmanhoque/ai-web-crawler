@@ -38,8 +38,12 @@ Search result performance needs to be more optimized. Currently there's a small 
 The search API its using right now might apparently be shut down? Pretty sure there's gonna be some
     alternative though, check.
 
+The tier bot might run into OOM error at a larger scale with 100s of partner sites, when trying to update the storage
+tier of each webpage. The indexer might also run into similar issue, but with indexing times being separated for each
+partner site it would happen later. One possible solution would sharding per-site and raising the pod limit.
 
-Debugging issues identified by qwen:
+
+Debugging issues identified by opus:
 
 I went through both repos without changing any files. I also ran the crawler's 11 test scripts in a temporary environment: all 183 checks pass when each script is run on its own. Running them together with pytest fails during collection, because the scripts share one SQLite database and run at import time.
 
