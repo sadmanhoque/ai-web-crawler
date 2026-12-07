@@ -148,8 +148,9 @@ s1 = tierbot.evaluate_pass(None, now=T0 + timedelta(minutes=1))
 db = SessionLocal()
 ps = db.get(PageStat, "/fresh")
 assert ps is not None
-check("fresh page held hot by the real tier bot (idle < warm_after)",
-      ps.tier == "hot" and s1.get("hold", 0) >= 1, (ps.tier, s1))
+check("fresh page held hot by the real tier bot (idle < warm_after: "
+      "not even a candidate, so the pass never evaluates it)",
+      ps.tier == "hot" and s1["evaluated"] == 0, (ps.tier, s1))
 db.close()
 
 s2 = tierbot.evaluate_pass(None, now=T0 + timedelta(minutes=2))

@@ -7,10 +7,11 @@ import uuid
 from datetime import timedelta
 from sqlalchemy import func, select
 from shared.config import load_profiles
-from shared.extract import extract_headline, extract_sections
+from shared.extract import extract_headline, extract_meta_description, extract_sections
 from shared.messages import CloseMsg, Depth, PageMsg, Section, get_redis, publish
+from shared.keywords import keyword_row
 from . import policy
-from .db import PageStat, Partner, SessionLocal, Site, utcnow
+from .db import PageStat, Partner, SessionLocal, Site, save_page, utcnow
 from .fetch import SiteCrawler
 from .registry import compute_next
 from shared.summarize import summarize
@@ -49,12 +50,21 @@ def _page_stat(url: str) -> tuple[int, str | None, str | None]:
         return (ps.hits, ps.content_hash, ps.summary) if ps else (0, None, None)
 
 
-def _save_summary(url: str, site_id: int, h: str, summary: str):
-    with SessionLocal() as s:
-        ps = s.get(PageStat, url) or PageStat(url=url, site_id=site_id, hits=0)
-        ps.content_hash, ps.summary, ps.updated_at = h, summary, utcnow()
-        s.merge(ps)
-        s.commit()
+def _stamp_row(url: str, site_id: int, *, body: str, title: str, sections: list[Section],
+               meta_description: str | None, summary: str | None = None) -> None:
+    """Keyword row for one crawled page — the same one-row-per-page rule the
+    feed watcher applies to feed items (docs/tiering.md): every page that gets
+    indexed keeps a title/description/keywords row in page_stats, which is
+    what makes it tierable and keyword-searchable even when its vectors are
+    gone. Publish first, then stamp — a crash in between just re-indexes on
+    the next crawl. Metering (hits/impressions/citations) and the tier are
+    deliberately NOT touched here."""
+    h = hashlib.sha256(body.encode()).hexdigest()
+    row = keyword_row(url=url, title=title or url, sections=sections,
+                      meta_description=meta_description)
+    save_page(url, site_id, content_hash=h, title=title or url,
+              last_indexed_at=utcnow(),
+              **row, **({"summary": summary} if summary else {}))
 
 
 def run_site(site: Site):
@@ -67,16 +77,16 @@ def run_site(site: Site):
         hits, old_hash, old_summary = _page_stat(url)
         depth = policy.page_depth(site, url, hits)
         title, headline = extract_headline(soup)            # must run before extract_sections
+        meta = extract_meta_description(soup)
+        body, summ = headline, None
         if depth == Depth.headline:
             sections = [Section(heading=title or url, heading_tag="h1", text=headline)]
         else:
             sections = extract_sections(soup)
+            body = "\n".join(x.text for x in sections)
             if depth == Depth.summary:
-                body = "\n".join(x.text for x in sections)
                 h = hashlib.sha256(body.encode()).hexdigest()
                 summ = old_summary if (h == old_hash and old_summary) else summarize(title, body)
-                if h != old_hash:
-                    _save_summary(url, site.id, h, summ)
                 sections = [Section(heading=title or url, heading_tag="h1", text=summ)]
         sections = [x for x in sections if x.text.strip()]
         if not sections:
@@ -85,6 +95,8 @@ def run_site(site: Site):
                            collection=collection, url=url, title=title or url, depth=depth,
                            sections=sections))
         total += 1
+        _stamp_row(url, site.id, body=body, title=title, sections=sections,
+                   meta_description=meta, summary=summ)
     publish(r, CloseMsg(crawl_id=crawl_id, site_id=site.id, collection=collection, total=total,
                         complete=crawler.complete and total > 0))
     _finish(site.id, f"ok: {total} pages, complete={crawler.complete}", success=True)

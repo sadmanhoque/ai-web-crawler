@@ -140,9 +140,17 @@ partner removed are reclaimed by heat decay -> demote.
 ## Tier bot (build order 4)
 
 `crawler/tierbot.py` runs as one thread in the crawler app (`TIER_BOT=0` to
-disable, `TIER_EVAL_MINUTES` for the interval, default 60). Each pass
-(`evaluate_pass`) evaluates every page of every enabled partner — exactly the
-rows tierctl's dry-run inspects:
+disable, `TIER_EVAL_MINUTES` for the interval, default 60). Each regular pass
+(`evaluate_pass`) is a *candidate* pass: the SQL filter `_candidate_pred` is
+a mirror of `target_tier`'s movement conditions, so only rows that can
+actually change tier are fetched (per partner, riding the `site_id` index) —
+the pass scales with the pages that can move, not with the whole corpus. As
+a safety net the worker runs a full every-page reconciliation sweep once
+every `TIER_FULL_SWEEP_HOURS` (default 24; `0` disables). tierctl's dry-run
+mirrors the next pass (candidate rows by default, `--full` for every page);
+the sweep inspects the full row set. `tests/test_tierbot_candidate.py`
+proves the filter equivalent to `target_tier` over a grid of every timestamp
+combination:
 
 1. **compute heat** with the page's partner `TierConfig` (effective config
    from `config/tiers.yaml`, see the Config section below)

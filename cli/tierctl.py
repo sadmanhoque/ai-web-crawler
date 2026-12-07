@@ -7,7 +7,7 @@ uses, so what you see is what will happen.
 Usage (from anywhere; needs DATABASE_URL, crawler side):
     python3 cli/tierctl.py status [--partner DOMAIN]
     python3 cli/tierctl.py explain URL            # (alias: heat) why a page is where it is
-    python3 cli/tierctl.py dry-run [--partner DOMAIN]
+    python3 cli/tierctl.py dry-run [--partner DOMAIN] [--full]
     python3 cli/tierctl.py transitions [--since 24h]
     python3 cli/tierctl.py metrics [--partner DOMAIN] [--since 30d]
     python3 cli/tierctl.py config [DOMAIN]        # effective tiering parameters
@@ -178,13 +178,17 @@ def cmd_dry_run(args):
     from crawler.tierbot import plan_pass
     from shared.tiers import parse_tier
     db = SessionLocal()
-    plan = plan_pass(db, partner_domain=args.partner)
+    # default: the candidate rows the bot's next pass will actually evaluate;
+    # --full: every partner page (the full reconciliation-sweep row set)
+    plan = plan_pass(db, partner_domain=args.partner, full=args.full)
     db.close()
     planned = [(parse_tier(ps.tier).value, t.value, why, site.domain, ps.url)
                for ps, site, _, t, why in plan if t is not parse_tier(ps.tier)]
     for cur, tgt, why, dom, url in sorted(planned):
         print(f"{cur:>4} -> {tgt:<4}  {dom}  {url}  ({why})")
-    print(f"\n{len(planned)} planned transition(s) out of {len(plan)} partner pages; "
+    scope = ("partner pages" if args.full
+             else "candidate rows (what the bot's next pass will evaluate)")
+    print(f"\n{len(planned)} planned transition(s) out of {len(plan)} {scope}; "
           f"nothing was applied.")
 
 
@@ -347,6 +351,9 @@ def main():
 
     p = sub.add_parser("dry-run", help="planned transitions, apply nothing")
     p.add_argument("--partner", help="filter by partner/site domain")
+    p.add_argument("--full", action="store_true",
+                   help="plan every partner page (default: the candidate rows the "
+                        "bot's next pass will evaluate)")
     p.set_defaults(fn=cmd_dry_run)
 
     p = sub.add_parser("transitions", help="recent tier events (tier_events log)")

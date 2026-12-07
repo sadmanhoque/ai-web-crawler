@@ -1,6 +1,6 @@
 """Tier bot: S3 Intelligent-Tiering for partner pages (docs/tiering.md).
 
-Each pass decides every partner page's tier with shared/tiers.target_tier
+Each pass decides partner pages' tiers with shared/tiers.target_tier
 (days since last access; any access promotes back to hot) and applies the
 moves:
 
@@ -20,6 +20,16 @@ down and stop costing vector storage. page_stats is committed after the
 message is out (a crash in between re-runs the move next pass; every
 indexer handler is idempotent).
 
+Regular passes are *candidate* passes: the SQL filter (_candidate_pred) is a
+mirror of target_tier's movement conditions, so only rows that can actually
+change tier are fetched (per partner, riding the site_id index) — the pass
+scales with the pages that can move, not with the corpus. As a safety net
+the worker also runs a full every-page reconciliation sweep once every
+TIER_FULL_SWEEP_HOURS (default 24h, 0 disables). tierctl's dry-run mirrors the
+next pass (candidate rows by default, `--full` for every page); the sweep
+inspects the full row set. tests/test_tierbot_candidate.py
+proves the filter equivalent to target_tier.
+
 Runs as one thread in the crawler app; with several crawler replicas a
 Postgres advisory lock makes sure only one pass runs at a time.
 """
@@ -27,22 +37,28 @@ import logging
 import os
 import threading
 from contextlib import contextmanager
+from datetime import timedelta
 
 import requests
 from bs4 import BeautifulSoup
-from sqlalchemy import text
+from sqlalchemy import and_, case, or_, text
 
 from shared.config import load_profiles
 from shared.extract import extract_headline, extract_meta_description, extract_sections
 from shared.keywords import keyword_row
 from shared.messages import DemoteMsg, PromoteMsg, RetierMsg, Section, get_redis, publish
 from shared.summarize import summarize
-from shared.tiers import TIER_ORDER, Tier, as_utc, parse_tier, target_tier, tier_config_for
+from shared.tiers import (LEGACY_TIERS, TIER_ORDER, Tier, TierConfig, as_utc, parse_tier,
+                          target_tier, tier_config_for)
 from .db import PageStat, Partner, SessionLocal, Site, engine, record_event, utcnow
 from .fetch import TIMEOUT, UA
 
 log = logging.getLogger("tierbot")
 EVAL_INTERVAL_MIN = float(os.getenv("TIER_EVAL_MINUTES", "10"))
+# A full (every-page) reconciliation sweep in addition to the candidate passes,
+# so any divergence between the SQL candidate filter and target_tier self-heals
+# within a day. 0 disables the sweep.
+FULL_SWEEP_HOURS = float(os.getenv("TIER_FULL_SWEEP_HOURS", "24"))
 _LOCK_KEY = 0x6C6D7462            # pg advisory lock: one tier pass cluster-wide
 
 
@@ -177,19 +193,62 @@ def transition_page(*, db, r, ps: PageStat, site: Site, partner: Partner,
     return result
 
 
-def plan_pass(db, now=None, partner_domain: str | None = None) -> list[tuple]:
-    """[(page_stat, site, partner, target, reason)] for every enabled partner
-    page — the rows the bot evaluates and tierctl dry-run displays."""
-    now = now or utcnow()
+def _idle_start():
+    """SQL mirror of shared.tiers.idle_since: the later of last_accessed_at
+    and last_indexed_at, None when both are null. Written as a CASE because
+    SQLite's GREATEST yields null for a single null argument while
+    Postgres's does not."""
+    acc, idx = PageStat.last_accessed_at, PageStat.last_indexed_at
+    return case(
+        (and_(acc.is_(None), idx.is_(None)), None),
+        (acc.is_(None), idx),
+        (idx.is_(None), acc),
+        (acc >= idx, acc),
+        else_=idx)
+
+
+_CODES = ("hot", "warm", "cold", *LEGACY_TIERS)
+_PROMOTABLE = tuple(c for c in _CODES if parse_tier(c) is not Tier.hot)   # 1. access -> hot
+_TO_COLD = tuple(c for c in _CODES if parse_tier(c) in (Tier.hot, Tier.warm))  # 2. idle -> cold
+_TO_WARM = tuple(c for c in _CODES if parse_tier(c) is Tier.hot)          # 3. idle -> warm
+
+
+def _candidate_pred(cfg: TierConfig, now):
+    """SQL mirror of target_tier's movement conditions: true exactly for the
+    rows whose tier CAN change right now (plus rows still holding a legacy
+    t0..t3 code, which the pass normalizes). Regular passes fetch only these,
+    so I/O and memory scale with the pages that can actually move instead of
+    the whole corpus. tests/test_tierbot_candidate.py proves the predicate
+    equivalent to target_tier over a grid of every timestamp combination."""
+    start = _idle_start()
+    conds: list = [PageStat.tier.in_(tuple(LEGACY_TIERS))]
+    if cfg.promote_on_access:
+        conds.append(and_(PageStat.tier.in_(_PROMOTABLE),
+                          PageStat.last_accessed_at.isnot(None),
+                          or_(PageStat.last_tier_change.is_(None),
+                              PageStat.last_accessed_at > PageStat.last_tier_change)))
+    if cfg.cold_after_days:
+        conds.append(and_(PageStat.tier.in_(_TO_COLD),
+                          start.isnot(None),
+                          start <= now - timedelta(days=cfg.cold_after_days)))
+    if cfg.warm_after_days:
+        conds.append(and_(PageStat.tier.in_(_TO_WARM),
+                          start.isnot(None),
+                          start <= now - timedelta(days=cfg.warm_after_days)))
+    return or_(*conds)
+
+
+def _plan_partner(db, partner: Partner, cfg: TierConfig, now, full: bool) -> list[tuple]:
+    """[(page_stat, site, partner, target, reason)] for one partner's pages:
+    candidate rows only unless full (the daily sweep / tierctl dry-run)."""
     q = (db.query(PageStat, Site, Partner)
          .join(Site, Site.id == PageStat.site_id)
          .join(Partner, Partner.site_id == Site.id)
-         .filter(Partner.enabled))
-    if partner_domain:
-        q = q.filter(Partner.domain == partner_domain)
-    plan, cfgs = [], {}
-    for ps, site, p in q.all():
-        cfg = cfgs.get(p.id) or cfgs.setdefault(p.id, tier_config_for(p))
+         .filter(Partner.id == partner.id, Partner.enabled))
+    if not full:
+        q = q.filter(_candidate_pred(cfg, now))
+    plan = []
+    for ps, site, p in q.yield_per(1000):
         target, reason = target_tier(parse_tier(ps.tier), cfg,
                                      last_accessed_at=ps.last_accessed_at,
                                      last_indexed_at=ps.last_indexed_at,
@@ -198,8 +257,26 @@ def plan_pass(db, now=None, partner_domain: str | None = None) -> list[tuple]:
     return plan
 
 
-def evaluate_pass(r, now=None, partner_domain: str | None = None) -> dict:
-    """One scheduled pass over every page of every enabled partner."""
+def plan_pass(db, now=None, partner_domain: str | None = None, full: bool = False) -> list[tuple]:
+    """[(page_stat, site, partner, target, reason)] for the pages a pass
+    evaluates — per partner, so each query rides the site_id index instead of
+    scanning the whole table. full=False (the bot's regular pass) plans only
+    candidate rows; full=True (daily sweep, tierctl) plans every page of every
+    enabled partner."""
+    now = now or utcnow()
+    pq = db.query(Partner).filter(Partner.enabled)
+    if partner_domain:
+        pq = pq.filter(Partner.domain == partner_domain)
+    plan = []
+    for p in pq:
+        plan.extend(_plan_partner(db, p, tier_config_for(p), now, full))
+    return plan
+
+
+def evaluate_pass(r, now=None, partner_domain: str | None = None, full: bool = False) -> dict:
+    """One pass over the partner pages. Candidate pass by default (only rows
+    that can move); full=True sweeps every page (the daily reconciliation,
+    tierctl)."""
     now = now or utcnow()
     stats = {"evaluated": 0, "hold": 0, "promoted": 0, "demoted": 0,
              "fetch_failed": 0, "gone": 0}
@@ -208,21 +285,33 @@ def evaluate_pass(r, now=None, partner_domain: str | None = None) -> dict:
             stats["skipped"] = 1                  # another replica is running a pass
             return stats
         with SessionLocal() as db:
-            for ps, site, p, target, reason in plan_pass(db, now, partner_domain):
-                stats["evaluated"] += 1
-                result = transition_page(db=db, r=r, ps=ps, site=site, partner=p,
-                                         to_tier=target, now=now, reason=reason)
-                stats[result] += 1
+            pq = db.query(Partner).filter(Partner.enabled)
+            if partner_domain:
+                pq = pq.filter(Partner.domain == partner_domain)
+            for p in pq.all():
+                for ps, site, p2, target, reason in _plan_partner(db, p, tier_config_for(p),
+                                                                  now, full):
+                    stats["evaluated"] += 1
+                    result = transition_page(db=db, r=r, ps=ps, site=site, partner=p2,
+                                             to_tier=target, now=now, reason=reason)
+                    stats[result] += 1
+                db.expunge_all()   # keep the identity map from growing across the corpus
     return stats
 
 
 def tier_worker_loop(stop: threading.Event):
-    log.info("tier bot started (pass every %g min)", EVAL_INTERVAL_MIN)
+    log.info("tier bot started (candidate pass every %g min%s)", EVAL_INTERVAL_MIN,
+             f", full sweep every {FULL_SWEEP_HOURS:g} h" if FULL_SWEEP_HOURS else "")
+    last_sweep = utcnow()
     while not stop.is_set():
         try:
-            stats = evaluate_pass(get_redis())
+            due = (FULL_SWEEP_HOURS > 0
+                   and (utcnow() - last_sweep) >= timedelta(hours=FULL_SWEEP_HOURS))
+            stats = evaluate_pass(get_redis(), full=due)
+            if due:
+                last_sweep = utcnow()
             if stats["evaluated"] and (stats["promoted"] or stats["demoted"] or stats["gone"]):
-                log.info("tier pass: %s", stats)
+                log.info("tier pass (%s): %s", "full" if due else "candidate", stats)
         except Exception:
             log.exception("tier pass failed")
         stop.wait(EVAL_INTERVAL_MIN * 60)

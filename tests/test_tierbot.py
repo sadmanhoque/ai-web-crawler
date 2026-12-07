@@ -90,10 +90,10 @@ def main():
     captured = []
     tierbot.publish = lambda r, m: captured.append(m)
 
-    # --- pass 1 ---
+    # --- pass 1 (candidate pass: h2, idle 5d < 14d, is not even evaluated) ---
     stats = tierbot.evaluate_pass(None, now=NOW)
     check("pass 1 stats",
-          stats == {"evaluated": 9, "hold": 1, "promoted": 1, "demoted": 4,
+          stats == {"evaluated": 8, "hold": 0, "promoted": 1, "demoted": 4,
                     "fetch_failed": 1, "gone": 2}, stats)
     t = rows()
     check("h1 hot -> warm", t["h1"].tier == "warm", t["h1"].tier)
@@ -129,10 +129,10 @@ def main():
     check("gone page: vectors deleted too", isinstance(by["gone"][0], DemoteMsg))
     check("flaky published nothing", "flaky" not in by)
 
-    # --- pass 2: settled; only the flaky page retries ---
+    # --- pass 2: settled; the candidate pass sees only the flaky page ---
     n, fetched_before = len(captured), len(fetched)
     stats2 = tierbot.evaluate_pass(None, now=NOW + timedelta(minutes=10))
-    check("pass 2 stats", stats2 == {"evaluated": 7, "hold": 6, "promoted": 0, "demoted": 0,
+    check("pass 2 stats", stats2 == {"evaluated": 1, "hold": 0, "promoted": 0, "demoted": 0,
                                      "fetch_failed": 1, "gone": 0}, stats2)
     check("pass 2 published nothing", len(captured) == n, captured[n:])
     check("pass 2 only re-fetched the flaky page", fetched[fetched_before:] == [u + "flaky"])

@@ -90,6 +90,18 @@ tierctl config [D]                effective tiering params, per-parameter proven
   the live CSE/Bing leg.
 
 ## Behaviours worth knowing
+- Every crawled page gets a keyword row stamped into `page_stats` at crawl
+  time (title, description, keywords, content hash — `scheduler._stamp_row`),
+  the same rule the feed watcher applies to feed items: that row is what makes
+  the page tierable and keyword-searchable even when its vectors are gone.
+  Stamping never touches metering (hits/impressions/citations) or the tier.
+- `site_stats` (Postgres view, created by `init_db` on every startup): one row
+  per SITE — the sum of its pages' hits/impressions/citations, page counts and
+  the hot/warm/cold split. Partner-level reporting ("how is AWS doing?");
+  `page_stats` itself stays per-page because tiering needs page granularity.
+  One-off cleanup of pre-canonicalisation URL-variant duplicates:
+  `scripts/dedupe_pages.py` (dry run by default, `--apply` to execute; merges
+  rows, re-points Qdrant, idempotent).
 - Re-indexing is idempotent (deterministic point ids). After a *complete* crawl the indexer deletes that site's
   points from older crawls (vanished pages, depth changes). Truncated/erroring crawls never delete.
 - Move copies vectors as-is (no re-embedding) then deletes from the source; the profile's embedding model must
