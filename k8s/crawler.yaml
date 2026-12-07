@@ -23,6 +23,12 @@ spec:
             - {name: TIERS_FILE, value: /config/tiers.yaml}
             - {name: CRAWL_WORKERS, value: "2"}
             - {name: REDIS_URL, value: "redis://redis:6379/0"}
+            # Shared Qdrant release (same as the indexer): one-off scripts run
+            # inside the pod (scripts/dedupe_pages.py) need the same address
+            # + API key the indexer uses.
+            - {name: QDRANT_URL, value: "http://qdrant:6333"}
+            - name: QDRANT_API_KEY
+              valueFrom: {secretKeyRef: {name: localmind-secrets, key: qdrant-api-key}}
             # Own database in the shared localmind-pg cluster. The Secret is
             # defined by the ai-web-search repo (k8s-manifests/secrets.*.yaml);
             # its crawler-db.yaml (DatabaseRole + Database, operator-managed)
