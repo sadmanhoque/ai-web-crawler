@@ -9,6 +9,14 @@ sites:
     render_js: true
     run_hour_utc: 19
     run_minute_utc: 0
+  - domain: learn.microsoft.com/azure
+    start_url: https://learn.microsoft.com/en-us/azure/
+    profile: docs
+    depth_override: full          # always index everything
+    max_pages: 5000
+    render_js: true
+    run_hour_utc: 14
+    run_minute_utc: 50
   - domain: en.wikipedia.org
     start_url: https://en.wikipedia.org/wiki/
     profile: encyclopedia
